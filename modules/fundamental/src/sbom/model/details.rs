@@ -685,6 +685,10 @@ impl SbomAdvisory {
     /// See [`upstream`] for why a remediation bundle is stored under its own identifier and
     /// reported under the CVEs it addresses. Statuses that keep their own identity are copied
     /// unchanged, so this pass is inert unless a bundle is present.
+    ///
+    /// Only the identity is projected. Everything a bundle asserts about a finding it fixes —
+    /// status, version range, fixed versions, packages — answers for the CVE it addresses, but a
+    /// score is an assertion about the bundle's own record and is left on it.
     async fn project_reported_identities<C: ConnectionTrait>(
         advisories: Vec<Self>,
         tx: &C,
@@ -715,12 +719,21 @@ impl SbomAdvisory {
                             advisory_id,
                             status.vulnerability.identifier.clone(),
                         );
+                        let expands = mapping.is_reported_under(&key);
                         mapping
                             .reported_heads(&key, &status.vulnerability, &heads)
                             .into_iter()
-                            .map(|vulnerability| SbomStatus {
-                                vulnerability,
-                                ..status.clone()
+                            .map(|vulnerability| {
+                                let mut projected = status.clone();
+                                projected.vulnerability = vulnerability;
+                                // A score belongs to the assessment that stated it. A bundle's
+                                // vector describes the bundle's own record and cannot be
+                                // attributed to each flaw it addresses; a CVE with a document of
+                                // its own already carries its own scores.
+                                if expands {
+                                    projected.scores.clear();
+                                }
+                                projected
                             })
                             .collect::<Vec<_>>()
                     })

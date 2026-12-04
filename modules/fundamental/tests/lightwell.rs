@@ -20,7 +20,10 @@ use trustify_common::{
 use trustify_module_fundamental::{
     advisory::service::AdvisoryService,
     purl::service::PurlService,
-    sbom::service::SbomService,
+    sbom::{
+        model::{AffectedSeverity, SbomAdvisorySummary},
+        service::SbomService,
+    },
     vulnerability::{model::VulnerabilityHead, service::VulnerabilityService},
 };
 use trustify_module_ingestor::common::Deprecation;
@@ -32,6 +35,12 @@ const CVE_WITH_DOCUMENT: &str = "CVE-2026-13769";
 const CVE_WITHOUT_DOCUMENT: &str = "CVE-2026-18654";
 /// The bundle that fixes `awscli` `1.42.47`.
 const BUNDLE: &str = "RHLW-2026-25b237f54b4f9d3d";
+/// The CVSS vector the bundle states for its own record.
+const BUNDLE_VECTOR: &str = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N";
+/// The rebuilt version the bundle fixes `awscli` with.
+const REBUILT: &str = "1.42.47+rhlw.1";
+/// The package the bundle fixes.
+const REBUILT_PURL: &str = "pkg:pypi/awscli@1.42.47";
 /// The title of the CVE document, which must not be the bundle's summary.
 const CVE_TITLE: &str = "Overly permissive File Permissions in AWS CLI";
 
@@ -382,6 +391,107 @@ async fn advisories_report_the_addressed_cves(ctx: &TrustifyContext) -> anyhow::
         ]),
         "the details must report the same identities as the list",
     );
+
+    Ok(())
+}
+
+/// A score belongs to the assessment that stated it, so a bundle's vector is never restated as
+/// the score of the CVEs it addresses, while the bundle keeps it on its own record.
+///
+/// One bundle vector can cover several flaws, which is what makes copying it unsound: nothing in
+/// the document says which of them the vector describes. The fix data and the status do answer for
+/// the CVE, so only the identity and the score are treated differently.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn scores_stay_on_the_bundle(ctx: &TrustifyContext) -> anyhow::Result<()> {
+    let sbom_id = ingest(ctx).await?;
+    let sbom_uuid = sbom_id
+        .clone()
+        .try_as_uid()
+        .expect("an SBOM identifier is a UUID");
+    let sbom_service = SbomService::new(PaginationCache::for_test());
+
+    let details = sbom_service
+        .fetch_sbom_details(sbom_id, vec![], &ctx.db)
+        .await?
+        .expect("SBOM details must be found");
+    let statuses = details
+        .advisories
+        .iter()
+        .flat_map(|advisory| &advisory.status)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses.len(),
+        2,
+        "one status per addressed CVE: {details:#?}"
+    );
+    for status in statuses {
+        assert!(
+            status.scores.is_empty(),
+            "{} must not be scored by the bundle that fixes it: {:#?}",
+            status.vulnerability.identifier,
+            status.scores,
+        );
+        assert_eq!(
+            status.fixed_versions,
+            [REBUILT.to_string()],
+            "the fix still answers for {} ",
+            status.vulnerability.identifier,
+        );
+    }
+
+    // Nor may the list's severity buckets borrow it: with no score attributable to the CVE, the
+    // finding is of unknown severity rather than the bundle's.
+    let counts = sbom_service
+        .batch_advisory_severity_counts(&[sbom_uuid], &ctx.db)
+        .await?;
+    assert_eq!(
+        counts.get(&sbom_uuid),
+        Some(&SbomAdvisorySummary::from([(AffectedSeverity::Unknown, 2)])),
+        "the bundle's severity must not be counted under the CVEs it addresses",
+    );
+
+    // Analyze projects the same identity, and must project the same way.
+    let vulnerability_service = VulnerabilityService::new(PaginationCache::for_test());
+    let analyzed = vulnerability_service
+        .analyze_purls_v3([REBUILT_PURL], &ctx.db, true)
+        .await?;
+    let statuses = analyzed
+        .get(REBUILT_PURL)
+        .map(|result| {
+            result
+                .details
+                .iter()
+                .flat_map(|details| &details.purl_statuses)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(!statuses.is_empty(), "the bundle matches {REBUILT_PURL}");
+    for status in statuses {
+        assert!(
+            status.purl_status.scores.is_empty(),
+            "{} must not be scored by the bundle: {:#?}",
+            status.purl_status.vulnerability.identifier,
+            status.purl_status.scores,
+        );
+    }
+
+    // The vector is not lost, only left where it was stated.
+    let bundle = vulnerability_service
+        .fetch_vulnerability(BUNDLE, Deprecation::Ignore, true, &ctx.db)
+        .await?
+        .expect("the bundle remains addressable under its own identifier");
+    let scores = bundle
+        .advisories
+        .iter()
+        .flat_map(|advisory| &advisory.head.scores)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scores.len(),
+        1,
+        "the bundle keeps its own vector: {bundle:#?}"
+    );
+    assert_eq!(scores[0].vector, BUNDLE_VECTOR);
 
     Ok(())
 }
