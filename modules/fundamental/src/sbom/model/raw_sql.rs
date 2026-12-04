@@ -215,25 +215,42 @@ pub fn batch_severity_counts_sql() -> String {
             AND r.vulnerability_id = a.vulnerability_id
     ),
 
-    -- Pick the highest severity per (sbom, reported vulnerability), collapsing
-    -- across advisories and CVSS versions into one row per unique vuln.
-    -- Scores are looked up by the stored source assessment, and only where the
-    -- assessment states the reported identifier itself: the score belongs to the
-    -- advisory that stated it, and a remediation bundle's vector describes the
-    -- bundle's own record rather than each flaw it addresses.
-    -- Unknown (no CVSS score) is treated as the lowest severity so that
-    -- a real score from any advisory always wins.
-    scored AS (
-        SELECT DISTINCT ON (a.sbom_id, a.reported_id)
+    -- Severity per finding, before picking the highest one.
+    -- An assessment that states the identifier itself is scored by its own scores.
+    -- A projected finding is scored by the target's own available severity: the
+    -- records that address it say nothing about it, and a remediation bundle's
+    -- vector describes the bundle's own record rather than each flaw it addresses.
+    finding_severity AS (
+        SELECT
             a.sbom_id,
-            COALESCE(avs.severity::text, 'unknown') AS severity
+            a.reported_id,
+            COALESCE(
+                avs.severity::text,
+                CASE
+                    WHEN a.source_vulnerability_id <> a.reported_id
+                    THEN v.base_severity::text
+                END,
+                'unknown'
+            ) AS severity
         FROM affected_reported a
         LEFT JOIN advisory_vulnerability_score avs
             ON avs.advisory_id = a.advisory_id
             AND avs.vulnerability_id = a.source_vulnerability_id
             AND a.source_vulnerability_id = a.reported_id
-        ORDER BY a.sbom_id, a.reported_id,
-            CASE avs.severity::text
+        LEFT JOIN vulnerability v ON v.id = a.reported_id
+    ),
+
+    -- Pick the highest severity per (sbom, reported vulnerability), collapsing
+    -- across advisories and CVSS versions into one row per unique vuln.
+    -- Unknown (no CVSS score) is treated as the lowest severity so that
+    -- a real score from any advisory always wins.
+    scored AS (
+        SELECT DISTINCT ON (sbom_id, reported_id)
+            sbom_id,
+            severity
+        FROM finding_severity
+        ORDER BY sbom_id, reported_id,
+            CASE severity
                 WHEN 'critical' THEN 5
                 WHEN 'high' THEN 4
                 WHEN 'medium' THEN 3

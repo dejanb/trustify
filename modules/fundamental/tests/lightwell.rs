@@ -448,15 +448,18 @@ async fn scores_stay_on_the_bundle(ctx: &TrustifyContext) -> anyhow::Result<()> 
         );
     }
 
-    // Nor may the list's severity buckets borrow it: with no score attributable to the CVE, the
-    // finding is of unknown severity rather than the bundle's.
+    // One CVE has its own scored document; only the document-less CVE is unknown.
+    // Neither projected finding may borrow the bundle's vector.
     let counts = sbom_service
         .batch_advisory_severity_counts(&[sbom_uuid], &ctx.db)
         .await?;
     assert_eq!(
         counts.get(&sbom_uuid),
-        Some(&SbomAdvisorySummary::from([(AffectedSeverity::Unknown, 2)])),
-        "the bundle's severity must not be counted under the CVEs it addresses",
+        Some(&SbomAdvisorySummary::from([
+            (AffectedSeverity::Medium, 1),
+            (AffectedSeverity::Unknown, 1),
+        ])),
+        "known CVE severity must survive while the bundle's own vector stays excluded",
     );
 
     // Analyze projects the same identity, and must project the same way.
