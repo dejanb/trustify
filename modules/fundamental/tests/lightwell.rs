@@ -317,6 +317,13 @@ async fn a_cve_without_a_document_is_answered_by_the_bundle(
         vec![BUNDLE.to_string()],
         "the bundle is the advisory that addresses the CVE",
     );
+    // The advisory's size is the number of vulnerabilities it reports, not the number of links it
+    // is stored under: one bundle link, two reported CVEs.
+    let counted = details.advisories[0].number_of_vulnerabilities;
+    assert_eq!(
+        counted, 2,
+        "the bundle addresses {CVE_WITH_DOCUMENT} and {CVE_WITHOUT_DOCUMENT}",
+    );
 
     // Asking for the bundle itself still answers with the bundle, not with the CVEs.
     let bundle = service
