@@ -1,0 +1,463 @@
+# TC-7850: implementation plan using the upstream table
+
+Status: ready for implementation; no production changes made by this plan.
+
+This is the current implementation plan from the TC-7850 discussion. It replaces
+the earlier suggestions to rekey Lightwell ingestion or introduce a new scope
+schema as a prerequisite. The reviews remain useful evidence, but their storage
+redesign and suffix-filter proposals are not instructions for this work.
+
+Priority: implement and validate on **release/0.7.z first**, then port the same
+read-model behavior to main.
+
+Verified baselines on 2026-12-03:
+
+- `origin/release/0.7.z`: `fd57d32862fea8b7e9235642efd16ce88cb73c9f`.
+- Existing work: `../trustify-tc-7850`, branch `tc-7850-lightwell-vulns`, including
+  its uncommitted code and S19 fixtures. Preserve that work while revising it.
+- Freshly fetched `origin/main`: `edd88620506b74dc608565ed970e00f6e9291557`.
+  The local main checkout is behind; port against the fetched branch. Changes
+  since the OSV comparison do not change the inspected upstream-table behavior.
+
+Background:
+[first-principles review](tc-7850-first-principles.md),
+[OSV comparison and live queries](tc-7850-osv-comparison.md).
+
+## 1. Objective and boundaries
+
+Use `advisory_vulnerability_upstream` to associate a Lightwell remediation bundle
+with its addressed CVEs consistently across Trustify's CVE-centric read paths.
+For upstream `awscli@1.42.47`, show the two CVEs with the Lightwell advisory and
+its fix; do not count the RHLW bundle as a third flaw in that view.
+
+Keep:
+
+- Ingested advisory, vulnerability, status, score, and remediation identifiers.
+- The RHLW source record, its own detail lookup, and its original document.
+- Directional upstream relationships, distinct from alias equivalence.
+- Existing status resolution and recommendation selection on source identities.
+
+This plan does **not** change vendor/repository matching, infer a new status from
+an upstream link, globally merge downstream records, or implement an “Applied”
+verdict policy. Those remain separate applicability/resolution work, including
+TC-7423. No schema migration or ingestion rekeying is planned.
+
+The native vulnerability catalog remains a catalog of stored records. Its total
+is not redefined as the number of underlying CVEs. A CVE-only catalog would need
+an explicit API/product contract; do not silently hide native RHLW/DSA/USN records.
+
+## 2. Contract: retain two identities
+
+An internal mapping carries:
+
+```text
+source_key:
+  advisory_id
+  source_vulnerability_id
+reported_vulnerability_id
+```
+
+Example:
+
+| Advisory | Source vulnerability | Reported vulnerability |
+| --- | --- | --- |
+| GHSA-wfp6-f47h-hxc3 | CVE-2026-13769 | CVE-2026-13769 |
+| GHSA-hqvf-45jj-mccq | CVE-2026-18654 | CVE-2026-18654 |
+| RHLW-2026-25b237… | RHLW-2026-25b237… | CVE-2026-13769 |
+| RHLW-2026-25b237… | RHLW-2026-25b237… | CVE-2026-18654 |
+
+Use the **source key** for association, score, status, context, and fix-version
+lookups. Use the **reported ID** for CVE-centric grouping, search, and distinct
+counts. The advisory identifier in the response continues to identify the
+source of the assessment and remediation.
+
+Never overwrite a source `vulnerability_id` and then try to load an
+`advisory_vulnerability` row under the reported CVE: that stored association may
+not exist. Never persist a fake association merely to satisfy a read path.
+
+## 3. Projection policy
+
+Implement one policy with these ordered rules:
+
+1. A source already keyed on a CVE keeps its own ID, even if it lists a different
+   CVE in `upstream`.
+2. An eligible Lightwell bundle with direct upstream CVE links expands to those
+   distinct CVE IDs, sorted deterministically.
+3. Otherwise retain the source ID. Do not drop an assessment because its target
+   vulnerability metadata is missing or its upstream entries are GHSA-only.
+
+Eligibility is explicit: `advisory.labels["type"]` is `osv`, its `document_id`
+uses the registered `RHLW-` namespace, and the source vulnerability ID equals
+that document ID. The OSV loader supplies `osv.id` as both the advisory identifier
+and `AdvisoryInformation.id`; `Graph::ingest_advisory` stores the latter as
+`document_id`. Pin those values in a fixture regression. Native records with CVE
+aliases keep rule 1. This identifies a producer's remediation bundle; it is not
+evidence of package applicability.
+
+Do not generalize eligibility to every non-CVE record with upstream links.
+In particular, the main port must preserve ordinary Debian/Ubuntu/GHSA behavior.
+Retain GHSA links as source relationships, but do not guess their CVE aliases or
+recursively traverse arbitrary upstream chains in this change. The Lightwell
+fixtures provide their CVE targets directly.
+
+The report's existing non-CVE/upstream behavior is the compatibility baseline.
+Confirm its observable behavior is preserved on 0.7. If main has acquired a
+broader report policy when the port starts, preserve that separately from the
+explicit Lightwell finding policy rather than silently narrowing or broadening
+unrelated records.
+
+## 4. Query and assembly design
+
+Extend/rework the branch's
+`modules/fundamental/src/vulnerability/upstream.rs` into the shared mapping
+module for fundamental read paths. Keep source classification and mapping in
+one place. SQL expressions used by count/filter queries must implement the same
+policy and be covered by parity tests; a Rust response helper alone is not enough.
+
+The logical mapping relation has two parts:
+
+```text
+eligible (advisory, source) -> each direct upstream CVE
+all other (advisory, source) -> source ID
+```
+
+Use a disjoint union or a guarded left join with fallback. Join on **both**
+`advisory_id` and `source_vulnerability_id`, not merely the advisory. Deduplicate
+the mapping before it multiplies source rows. A CVE-keyed subject must not join
+to replacement upstream IDs.
+
+For already bounded, unpaginated details, batch-load mapping and target metadata
+for the source rows in that response. Keep bind parameters chunked. Do not load
+the entire upstream table, introduce a per-status lookup, or read raw documents
+from object storage on every request.
+
+For SQL filters, aggregates, and paginated collections, apply the mapping before
+filtering on the reported ID, computing distinct totals, and paging. Status
+resolution still uses source identities before report projection. These are
+different stages, not a requirement to project before every operation.
+
+Metadata rules:
+
+- Load a reported CVE's own head/description when available.
+- Without a stored CVE row, return a minimal, non-normative head with its ID and
+  unknown metadata. Do not copy the bundle title, dates, CWEs, or base severity
+  into a fabricated CVE head, and do not create a database row during a read.
+- Keep directly attributable CVE scores. Do not clone a bundle-level CVSS score
+  into each projected CVE's score collection. Such bundle scores remain on the
+  native source record. Projected severity is the CVE's own available severity,
+  otherwise unknown; ordinary direct-assessment score behavior stays unchanged.
+- Keep fixes, packages, and contexts attached to their original source key and
+  package/context scope when expanding a row.
+
+Avoid two copies of the existing ~50-line SBOM/PURL post-pass. Share identity and
+metadata loading; let each DTO adapter retain its own package/status structure.
+
+## 5. Endpoint behavior
+
+All paths below are mounted under `/api`.
+
+| Surface | Planned behavior |
+| --- | --- |
+| `/v3/sbom/{id}` and `/v3/sbom/{id}/advisory` | Project eligible Lightwell statuses to separate addressed CVEs; retain advisory/status/context attribution |
+| `/v3/sbom` severity totals | Count distinct reported flaws using the same identity policy as SBOM details, with the existing affected-status semantics |
+| `/v3/purl/{key}` qualified-PURL details | Apply the shared mapping to statuses and their fix versions |
+| `/v3/purl/{key}` versioned-PURL details | Cover the separate `VersionedPurlAdvisory` assembler; do not assume the qualified path handles it |
+| Base-PURL details | Keep the existing versions collection; there is no advisory-status collection to rename here |
+| `/v2/purl/recommend`, `/v3/purl/recommend` | Preserve winner selection and source assessments; expand eligible reported IDs without merging statuses or sources |
+| `/v3/purl/recommend/report` | Preserve resolve-before-project ordering and package selection; use the shared mapping for addressed IDs and report counts |
+| `/v2/vulnerability/analyze`, `/v3/vulnerability/analyze` | Use reported IDs consistently, retaining original keys for source-data assembly |
+| `/v3/vulnerability/{CVE}` | Include direct advisory associations plus eligible downstream Lightwell associations, loading each through its original key |
+| `/v3/advisory/{Lightwell key}` | Its addressed-vulnerability collection uses the same CVE mapping; raw download preserves the original source record |
+| Native `/v3/vulnerability` list and `/v3/vulnerability/{RHLW ID}` | Keep source records addressable; no blanket source-ID removal or alias merging |
+
+For CVE navigation, discover downstream associations through
+`upstream_id = requested_CVE`, then load their actual `(advisory, source)` rows.
+Union with direct associations and deduplicate by source association. Preserve
+deprecation filtering and deterministic ordering. Do not feed a synthesized
+Lightwell/CVE join into an existing loader that assumes a direct FK relationship.
+
+If a requested CVE has no stored row but is a target of an eligible upstream
+association, build the same minimal read-only head and expose its associations.
+A nonexistent ID with no direct or eligible upstream reference still returns 404.
+
+Advisory addressed-vulnerability counts must agree with that advisory's mapped
+collection. Native catalog totals continue to count native records. Audit
+`has_fix_versions` so a stored CVE can discover an indirect Lightwell fix through
+the relation without rewriting the native catalog's membership. Include the
+same deprecation and eligibility filters in its SQL `EXISTS` query.
+
+## 6. Implementation sequence on 0.7
+
+### Work package A: characterization and shared mapping
+
+Files:
+
+- `modules/fundamental/src/vulnerability/upstream.rs` (exists in the WIP).
+- `modules/fundamental/src/vulnerability/mod.rs`.
+- `modules/fundamental/src/purl/endpoints/test.rs`.
+
+Replace inconsistent `display_ids`/`display_heads` decisions with one policy.
+Introduce private mapping/source-key types as needed, with explicit producer
+eligibility. Add tests for CVE-keyed sources, multiple CVEs, duplicate links,
+GHSA-only links, missing target rows, multiple subjects per advisory, and ordinary
+non-Lightwell downstream records. Establish a fixture-level parity test between
+Rust projection and the SQL identity relation.
+
+### Work package B: details, recommendations, and analyze
+
+Files:
+
+- `modules/fundamental/src/sbom/model/details.rs`.
+- `modules/fundamental/src/purl/model/details/purl.rs`.
+- `modules/fundamental/src/purl/model/details/versioned_purl.rs`.
+- `modules/fundamental/src/purl/service/mod.rs`.
+- `modules/fundamental/src/vulnerability/service/mod.rs`.
+- Corresponding `sbom/endpoints/test.rs`, `purl/endpoints/test.rs`,
+  `vulnerability/service/test.rs`, and `vulnerability/endpoints/test.rs`.
+
+Reuse the WIP's useful batching and fixtures, but replace its duplicated
+post-passes and bundle-metadata fallback. Thread the original keys through
+analyze's intermediate data and through fixes/remediation assembly. Keep source
+statuses separate; do not create a new cross-vendor precedence rule.
+
+### Work package C: SQL counts and filters
+
+Files:
+
+- `modules/fundamental/src/sbom/model/raw_sql.rs`.
+- `modules/fundamental/src/vulnerability/service/mod.rs`.
+- `modules/fundamental/src/sbom/endpoints/test.rs`.
+- `modules/fundamental/src/vulnerability/service/test.rs`.
+
+Map identities before severity aggregation. Preserve the source key for score
+joins while following the metadata rules above. Check count/list parity, status
+and identifier filters, `has_fix_versions`, and pagination including `limit=0`.
+Use the existing limiter/cache; include all new filtering inputs in cache keys.
+
+### Work package D: advisory/CVE navigation
+
+Files:
+
+- `modules/fundamental/src/vulnerability/model/details/mod.rs`.
+- `modules/fundamental/src/vulnerability/model/details/vulnerability_advisory.rs`.
+- `modules/fundamental/src/advisory/model/details/mod.rs`.
+- `modules/fundamental/src/advisory/model/details/advisory_vulnerability.rs`.
+- `modules/fundamental/src/vulnerability/service/mod.rs`.
+- Corresponding advisory/vulnerability service and endpoint test files.
+
+Refactor the relevant assemblers to accept the explicit source association and
+reported head. Preserve package/context restrictions in status queries and SBOM
+backlinks; do not broaden applicability by requesting every row of an advisory.
+Keep the existing response shapes where they can express the contract. If a
+public field is necessary to distinguish an indirect relationship, document it
+as an additive API change and regenerate OpenAPI before calling this complete.
+
+### Work package E: scenario and release validation
+
+Files:
+
+- `modules/fundamental/src/correlation/test.rs`.
+- `etc/test-data/scenarios/S19_lightwell_crossbranch_awscli/`.
+- The implementation/review documentation.
+
+Extend S19 beyond its current report and `include_resolved=true` checks. Add
+default-view, qualified/versioned PURL, analyze, count, and navigation assertions
+using shared expectations. Annotate the reporter's original README discrepancies;
+do not silently turn observed behavior into a new domain requirement.
+
+All seven `sbom_*.cdx.json` fixtures are currently ignored by `.gitignore`.
+Ensure the implementation deliberately includes them and verify the scenario
+from a clean checkout. Do not add an unrelated repository-wide ignore exception.
+
+Deliver A-E as reviewable commits/changes in the same implementation series;
+tests and SQL parity are release requirements, not optional later cleanup.
+
+## 7. Regression cases and acceptance
+
+| Case | Acceptance for this implementation |
+| --- | --- |
+| S19 upstream awscli `1.42.47` | C1/C2 appear with GHSA and Lightwell provenance; LW fix on both; affected flaw count is two; no third RHLW flaw in the CVE-centric result |
+| Ordinary CVE-keyed record with different upstream CVE | Its identifier is unchanged on every touched path |
+| Two CVEs in one RHLW bundle | Two distinct flaw identities, never a single alias-equivalence group |
+| CVE document absent | Fix and relationship remain visible using minimal target metadata; no invented CVE attributes and no write during reads |
+| GHSA-only upstream | Existing own-ID fallback remains; no guessed alias resolution |
+| Non-Lightwell downstream record | Native identity and assessments unchanged by the Lightwell policy |
+| Deprecated advisory revision | Same exclusion behavior in details, downstream associations, fixes, and counts |
+| Multiple packages/contexts in a bundle | No cross-package/context fix leakage |
+| Counts, filters, and pagination | Same mapped identity policy; no deduplication after paging and no cached total under an incomplete key |
+| CVE and advisory navigation | Indirect association works in both directions while original RHLW detail/download remains accessible |
+| Netty Red Hat winner | Red Hat's Fixed assessment and selected report package remain unchanged after Lightwell ingestion |
+| Existing populated upstream links | Correct read behavior without reingestion or changed stored status keys |
+
+The netty test must not be weakened into “some Fixed row exists” if the selected
+report outcome changes. Assert the Red Hat advisory's assessment and stable
+report membership explicitly. Conversely, do not require the known unrelated
+Lightwell Affected row merely to justify a projection test. This work does not
+promise to remove the pre-existing vendor-blind match from assertion-list APIs;
+document any surviving conflicting source assessment.
+
+For `1.42.46` and already patched `1.45.26+rhlw.1`, test identity, provenance,
+and current selection behavior without claiming that upstream projection adds
+same-base eligibility or an Applied verdict. Those semantics require the
+separate applicability/resolution work. New failures that alter an existing
+winner or hide a source assessment still block release.
+
+## 8. Existing data and query cost
+
+No rekeying, deletion, or replacement of stored RHLW records is required.
+The mapping works immediately where upstream links already exist.
+
+Audit old Lightwell advisories with no upstream links. Missing CVE links alone
+are not proof of incomplete ingestion: GHSA-only upstream is valid. Inspect the
+retained source before deciding a record needs a backfill. If needed, implement
+an idempotent, separately registered data migration that only restores missing
+relationships using the existing schema; ordinary duplicate uploads return early
+and must not be presented as a backfill mechanism.
+
+Use bulk queries and chunk large inputs. Check `EXPLAIN` for the reverse lookup
+on `upstream_id` and for the mapped severity query with realistic data sizes.
+The source-oriented primary key may not serve reverse lookups efficiently. Add
+an index migration only if required by the access pattern; an index is not a
+prerequisite to changing the domain model. Avoid a new materialized mapping or
+view migration unless measurements justify it; a shared query relation can use
+the existing table directly.
+
+## 9. Main port
+
+Recheck main and TC-7547 PR #2904 before starting the port; do not assume its
+status or conflict shape from the old handoff. Port behavior and fixtures rather
+than cherry-picking response post-passes mechanically.
+
+Main differences already verified:
+
+- OSV fixes are `VendorFix` remediations associated with affected assertions,
+  rather than 0.7's ingested exact Fixed statuses.
+- Report candidate selection uses `CorrelationService::prepare_purl_candidates`
+  and `query_prepared_purl_candidates` in
+  `modules/fundamental/src/purl/service/mod.rs`.
+- Native correlation results are materialized by
+  `modules/correlation/src/service/projection.rs`; filters and counts read
+  stored vulnerability identities and generations.
+
+For the report, preserve candidate selection and native resolved outcomes, then
+batch-map each winning `(advisory, source subject)` to its addressed CVEs for
+report grouping/counts. Load links by that pair, not by the winning advisory alone.
+Keep a candidate's source status/remediation references through this step.
+Reuse the fundamental mapping module for the other surfaces in section 5.
+
+**Native correlation is not silently redefined as a CVE-only API.** It can retain
+RHLW verdict identities with `VulnerabilityRef.upstream`, consistent with OSV's
+source-record model. Verify that relation and the console's links still work.
+Native verdict counts and CVE-centric SBOM/report counts describe different
+collections; document that distinction instead of forcing equal numbers.
+
+If a later requirement asks the materialized correlation API itself to return
+CVE-centric verdicts, it needs a separate explicit contract for combining
+multiple source assessments. Such a change must cover
+`modules/correlation/src/service/mod.rs`, `pagination.rs`, `projection.rs`,
+stored keys/counts, resolver-version invalidation, refresh, and the API/UI
+models. A rename after reading one page is not an acceptable implementation.
+That native-verdict redesign is not required for the port described here.
+
+Run the same Lightwell identity/navigation tests on main, plus native-correlation
+regressions proving ordinary downstream identities and report winners remain
+unchanged. A passing 0.7 test suite is not evidence that the main port works.
+
+## 10. Validation and completion
+
+The following are **planned checks**, not checks run while writing this plan.
+From the applicable implementation worktree:
+
+```sh
+cargo test -p trustify-module-fundamental --lib lightwell -- --test-threads=1
+cargo test -p trustify-module-fundamental --lib s19_lightwell -- --test-threads=1
+cargo test -p trustify-module-fundamental --lib upstream -- --test-threads=1
+cargo test -p trustify-module-ingestor lightwell -- --test-threads=1
+cargo test -p trustify-module-fundamental --lib -- --test-threads=1
+cargo xtask precommit
+```
+
+Also run each new navigation, count/filter, and non-Lightwell regression by its
+actual test name; the filters above may not select all of them. On main run the
+relevant `trustify-module-correlation` service, projection, and report tests.
+If an index/data migration is added, run
+`cargo test -p trustify-migration --test tests` and its specific regression.
+Use current package/test names from each branch.
+
+`precommit` does not run tests and requires a container runtime for OpenAPI
+validation. Report actual results, environmental failures, and any skipped
+validation. Regenerate contracts through their generators if annotations/models
+change; inspect all resulting diffs. Finish with formatting, whitespace checks,
+and Git status, preserving unrelated work.
+
+Completion requires the endpoint matrix, metadata policy, SQL/count parity,
+fixture inclusion, existing-data audit, and main-port regressions to be accounted
+for. The release notes must say this fixes upstream correlation/presentation and
+navigation; they must not claim vendor matching or Applied resolution is fixed.
+
+## 11. Documentation status
+
+Use this file as the implementation checklist. The earlier first-principles
+review and OSV comparison explain why this approach was selected. The old WIP
+handoff and HTML review describe previous implementations/proposals and are not
+the current specification.
+
+Writing this plan changed documentation only. Production tests and the planned
+implementation checks above have not been rerun for this documentation change.
+
+## 12. Implementation status
+
+### A — landed
+
+`11c3b0dc fix(fundamental): report remediation bundles under the CVEs they address`.
+
+One policy in `vulnerability/upstream.rs`: `Statement` (structural eligibility),
+`display_ids` (the only fallback), `SourceKey`, and `Mapping::load`/`reported_cves`.
+`purl/service/mod.rs` lost its inline, ungated upstream query and its
+`starts_with("CVE-")` check; `StatusInfo.upstream` now carries only the CVEs an
+eligible bundle is reported under.
+
+Two deviations, both because `pub(crate)` dead code is a `clippy`/precommit error
+and must not land before its consumer:
+
+1. `load_heads`/`reported_heads` moved to B, where the details DTOs consume them;
+   the minimal-head metadata rule is implemented and tested there.
+2. The Rust↔SQL parity test moved to C, alongside the SQL it must mirror.
+
+### B — landed
+
+One projection helper per assembler, identical in shape: build the mapping from
+the `(advisory, vulnerability)` pairs already assembled, return the input
+unchanged when nothing expands, otherwise replace each status head through
+`Mapping::reported_heads`.
+
+- `sbom/model/details.rs` (`SbomDetails::from_entity`).
+- `purl/model/details/purl.rs` (`PurlAdvisory::from_entities`).
+- `purl/model/details/versioned_purl.rs` (`VersionedPurlAdvisory::from_entities`;
+  `VersionedPurlStatus` gained `Clone` for the copy-not-move projection).
+- `purl/service/mod.rs` (`assemble_recommend_entry`): statuses are expanded to
+  `(reported id, status)` pairs and then sorted and grouped by the reported id, so
+  a bundle forms one row per CVE instead of a row of its own. This is mapping
+  *before* grouping, not a response post-pass.
+
+Metadata policy: an expanded subject is described by each CVE's stored head; a
+CVE with no stored row is reported by identifier alone. No bundle title, dates,
+CWEs or scores are copied — asserted in
+`vulnerability::upstream::test::expanded_subject_does_not_borrow_bundle_metadata`.
+
+Analyze (`vulnerability/service/mod.rs`) needs no projection: it builds every
+status head from the vulnerability it was queried by, so a bundle's range is only
+reachable under the bundle's own ID. Making analyze answer for a CVE is the
+reverse traversal in D, not an identity fix here.
+
+`lightwell_preserves_redhat_recommendations` was rewritten to the plan §7
+contract: the Red Hat assessment is asserted by advisory, and no vulnerability ID
+starting with `RHLW-` may be listed. It no longer looks the CVE up positionally,
+which stopped working once a CVE could be reported by more than one advisory.
+
+New `modules/fundamental/tests/lightwell.rs` uses the S19 fixtures (now in the
+working tree, all seven `*.cdx.json` git-ignored) to assert identity and metadata
+in SBOM details, qualified and versioned PURL details, and to pin the counting
+contract: the stored `RHLW-…` record stays addressable and stays in the native
+catalog list, while an addressed CVE only appears there if it has its own
+document.
