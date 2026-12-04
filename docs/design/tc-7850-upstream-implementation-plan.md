@@ -226,8 +226,8 @@ Files:
 
 - `modules/fundamental/src/sbom/model/raw_sql.rs`.
 - `modules/fundamental/src/vulnerability/service/mod.rs`.
-- `modules/fundamental/src/sbom/endpoints/test.rs`.
-- `modules/fundamental/src/vulnerability/service/test.rs`.
+- `modules/fundamental/src/vulnerability/upstream.rs` (the SQL form of the policy).
+- `modules/fundamental/tests/lightwell.rs`, and the parity test beside the policy.
 
 Map identities before severity aggregation. Preserve the source key for score
 joins while following the metadata rules above. Check count/list parity, status
@@ -461,3 +461,55 @@ in SBOM details, qualified and versioned PURL details, and to pin the counting
 contract: the stored `RHLW-…` record stays addressable and stays in the native
 catalog list, while an addressed CVE only appears there if it has its own
 document.
+
+### C — landed
+
+B moved identity in the Rust assemblers. Two paths never reach them: the SBOM
+list's severity counts are aggregated in one hand-written SQL query over
+`purl_status.vulnerability_id`, and `has_fix_versions` is an inline SQL predicate
+over the same column. Both still keyed on the stored record, so a bundle was one
+finding in the list while its CVEs were two findings in the details, and a CVE
+whose only fix is a bundle did not pass `has_fix_versions` at all.
+
+Measured on S19 with one bundle ingested, before C:
+
+```text
+details    {CVE-2026-13769, CVE-2026-18654}
+list        {medium: 1}
+has_fix    [RHLW-2026-25b237f54b4f9d3d]
+```
+
+And after: `{medium: 2}` and `[CVE-2026-13769, RHLW-2026-25b237f54b4f9d3d]`. With all
+26 S19 bundles ingested, the same base PURL matches every one of them (the
+vendor-blind match of TC-7423); the list counted 26 findings and now counts 2 CVEs.
+
+The SQL form of the policy lives next to the Rust one, in
+`vulnerability/upstream.rs`:
+
+- `eligibility(link, document)` — the three structural conditions, and the CVE-only
+  upstream filter, in one string.
+- `reported_identity_cte()` — a CTE of `(advisory_id, vulnerability_id, reported_id)`.
+- `reported_under(assessment, vulnerability)` — a self-contained `EXISTS` predicate.
+
+`raw_sql::batch_severity_counts_sql` gains the CTE and an `affected_reported` step
+that resolves the reported ID before aggregation; `scored` then partitions by
+`reported_id` while joining `advisory_vulnerability_score` on the *source* pair, so
+a score keeps its provenance and a CVE reported by several bundles takes the
+highest severity among them. `vulnerability/service/mod.rs` uses `reported_under`
+in its `has_fix_versions` expression.
+
+No cache-key change: C adds no query input. It changes what existing inputs mean.
+
+Tests:
+
+- `vulnerability::upstream::test::sql_identity_matches_the_policy` — the parity test
+  deferred from A. It ingests the three real RHLW imports, loads the mapping for
+  every stored link through both `Mapping::load` and the CTE, and asserts identical
+  `(advisory, vulnerability) -> [reported]` maps, plus that every reported
+  identifier is a CVE. It lives in `upstream.rs` rather than in an endpoint test
+  because the SQL builders are `pub(crate)`.
+- `tests/lightwell.rs::counts_and_filters_follow_the_reported_identity` — the same
+  fixture as B: the list's severity counts sum to the number of distinct
+  identifiers the details report, `has_fix_versions` contains the CVE that only a
+  bundle fixes, and still contains the stored record (the accepted counting
+  contract) but not a CVE with no document.

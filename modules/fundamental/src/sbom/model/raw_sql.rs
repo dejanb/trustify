@@ -1,4 +1,4 @@
-use crate::legacy_context;
+use crate::{legacy_context, vulnerability::upstream};
 
 /// PURL applicability is package-local; the SBOM root is only a fallback for
 /// packages without a recognized RPM product context.
@@ -15,9 +15,14 @@ pub fn context_cpe_filter_sql() -> String {
 }
 
 /// Returns SQL that counts affected vulnerabilities grouped by severity for
-/// multiple SBOMs in a single query. Combines PURL-based matching (via
-/// `purl_status` + `version_matches()`), name-keyed CPE matching (via
-/// `product_status` + package name matching), and package-level CPE-identity
+/// multiple SBOMs in a single query.
+///
+/// Counts are per *reported* finding, not per stored assessment: a remediation
+/// bundle is stored under its own identifier but is reported under each CVE it
+/// addresses, so the aggregation happens after the identity is resolved (see
+/// [`upstream::reported_identity_cte`]). Matching still combines PURL-based
+/// matching (via `purl_status` + `version_matches()`), name-keyed CPE matching
+/// (via `product_status` + package name matching), and package-level CPE-identity
 /// matching (via `cpe_status` + `version_matches()`, mirroring
 /// [`cpe_advisory_info_sql`] so SBOM-list severity counts agree with the
 /// details endpoint). Takes `$1 = Uuid[]` and returns
@@ -36,6 +41,9 @@ pub fn batch_severity_counts_sql() -> String {
     input_sboms AS (
         SELECT unnest($1::uuid[]) AS sbom_id
     ),
+
+    -- The identity each stored assessment is reported under, from the one shared policy.
+    {reported_identity},
 
     -- Shared CTE: SBOM package info including version, base_purl_id,
     -- and name/namespace. Referenced 3x so PostgreSQL auto-materializes
@@ -193,19 +201,35 @@ pub fn batch_severity_counts_sql() -> String {
         SELECT * FROM cpe_version_matches
     ),
 
-    -- Pick the highest severity per (sbom, vulnerability), collapsing
+    -- Resolve the identity before aggregating: a bundle that addresses several
+    -- CVEs is one finding per CVE, and one that addresses none keeps its own ID.
+    affected_reported AS (
+        SELECT DISTINCT
+            a.sbom_id,
+            a.advisory_id,
+            a.vulnerability_id AS source_vulnerability_id,
+            COALESCE(r.reported_id, a.vulnerability_id) AS reported_id
+        FROM all_affected a
+        LEFT JOIN reported_identity r
+            ON r.advisory_id = a.advisory_id
+            AND r.vulnerability_id = a.vulnerability_id
+    ),
+
+    -- Pick the highest severity per (sbom, reported vulnerability), collapsing
     -- across advisories and CVSS versions into one row per unique vuln.
+    -- Scores are looked up by the stored source assessment: the score belongs to
+    -- the advisory that stated it, not to the identifier it is reported under.
     -- Unknown (no CVSS score) is treated as the lowest severity so that
     -- a real score from any advisory always wins.
     scored AS (
-        SELECT DISTINCT ON (a.sbom_id, a.vulnerability_id)
+        SELECT DISTINCT ON (a.sbom_id, a.reported_id)
             a.sbom_id,
             COALESCE(avs.severity::text, 'unknown') AS severity
-        FROM all_affected a
+        FROM affected_reported a
         LEFT JOIN advisory_vulnerability_score avs
             ON avs.advisory_id = a.advisory_id
-            AND avs.vulnerability_id = a.vulnerability_id
-        ORDER BY a.sbom_id, a.vulnerability_id,
+            AND avs.vulnerability_id = a.source_vulnerability_id
+        ORDER BY a.sbom_id, a.reported_id,
             CASE avs.severity::text
                 WHEN 'critical' THEN 5
                 WHEN 'high' THEN 4
@@ -234,6 +258,7 @@ pub fn batch_severity_counts_sql() -> String {
             &legacy_context::attribute_proof("proof_d.sbom_id = sp.sbom_id"),
         ),
     )
+    .replace("{reported_identity}", &upstream::reported_identity_cte())
     .replace(
         "{product_context}",
         &legacy_context::filter(

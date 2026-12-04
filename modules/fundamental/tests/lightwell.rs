@@ -7,12 +7,15 @@
 
 #![recursion_limit = "512"]
 
-use std::str::FromStr;
+use std::{collections::BTreeSet, str::FromStr};
 
 use test_context::test_context;
 use test_log::test;
 use trustify_common::{
-    db::pagination_cache::PaginationCache, id::Id, model::Paginated, purl::Purl,
+    db::{pagination_cache::PaginationCache, query::Query},
+    id::Id,
+    model::Paginated,
+    purl::Purl,
 };
 use trustify_module_fundamental::{
     purl::service::PurlService,
@@ -148,6 +151,88 @@ async fn purl_details_report_the_addressed_cves(ctx: &TrustifyContext) -> anyhow
         .map(|status| &status.vulnerability)
         .collect::<Vec<_>>();
     assert_reported_under_cves(&heads);
+
+    Ok(())
+}
+
+/// The SBOM list and the `has_fix_versions` filter follow the same identity as the details.
+///
+/// `batch_advisory_severity_counts` aggregates in SQL, before any status reaches Rust, so it
+/// resolves the identity in SQL (`vulnerability::upstream::reported_identity_cte`); the two
+/// answers must agree.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn counts_and_filters_follow_the_reported_identity(
+    ctx: &TrustifyContext,
+) -> anyhow::Result<()> {
+    let sbom_id = ingest(ctx).await?;
+    let sbom_uuid = sbom_id
+        .clone()
+        .try_as_uid()
+        .expect("an SBOM identifier is a UUID");
+    let sbom_service = SbomService::new(PaginationCache::for_test());
+
+    let details = sbom_service
+        .fetch_sbom_details(sbom_id, vec![], &ctx.db)
+        .await?
+        .expect("SBOM details must be found");
+    let reported = details
+        .advisories
+        .iter()
+        .flat_map(|advisory| &advisory.status)
+        .map(|status| status.vulnerability.identifier.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        reported,
+        BTreeSet::from([
+            CVE_WITH_DOCUMENT.to_string(),
+            CVE_WITHOUT_DOCUMENT.to_string()
+        ]),
+        "the details report the CVEs the bundle addresses",
+    );
+
+    // One row in the list's summary is one reported finding, not one stored assessment.
+    let counts = sbom_service
+        .batch_advisory_severity_counts(&[sbom_uuid], &ctx.db)
+        .await?;
+    let counted = counts
+        .get(&sbom_uuid)
+        .map(|severities| severities.values().sum::<u64>())
+        .unwrap_or_default();
+    assert_eq!(
+        counted,
+        reported.len() as u64,
+        "the list must count the same findings the details report: {counts:?}",
+    );
+
+    // A CVE whose only fix is a remediation bundle has a fix version. Its `purl_status` row is
+    // stored under the bundle, and the filter must follow the reported identity.
+    let vulnerability_service = VulnerabilityService::new(PaginationCache::for_test());
+    let fixed = vulnerability_service
+        .fetch_vulnerabilities(
+            Query {
+                q: "has_fix_versions=true".into(),
+                ..Default::default()
+            },
+            Paginated::default(),
+            Default::default(),
+            &ctx.db,
+        )
+        .await?;
+    let fixed = fixed
+        .items
+        .iter()
+        .map(|item| item.head.identifier.clone())
+        .collect::<BTreeSet<_>>();
+
+    assert!(
+        fixed.contains(CVE_WITH_DOCUMENT),
+        "{CVE_WITH_DOCUMENT} is fixed by the bundle: {fixed:?}",
+    );
+    // The catalog still lists the stored record itself, which has a fix version of its own.
+    assert!(fixed.contains(BUNDLE), "{fixed:?}");
+    // A CVE with no stored document is not a catalog entry, however it is reported.
+    assert!(!fixed.contains(CVE_WITHOUT_DOCUMENT), "{fixed:?}");
 
     Ok(())
 }
