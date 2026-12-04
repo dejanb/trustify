@@ -592,3 +592,77 @@ with only the three environmental `cvss_v4_score_after_migration` failures (no
 `psql`/`pg_restore` on `PATH`); `--test '*'` all green; `clippy --all-targets
 --all-features` clean; `cargo xtask precommit` exit 0 with no `openapi.yaml` diff
 (D adds no field).
+
+### E — landed
+
+A–D change what the API answers. E is what makes the answer checkable: the S19
+scenario had a manifest and nothing that read it. `expected-remediation.json` was
+committed with the fixtures and, before this work, had no consumer at all.
+
+**One test, one manifest.** `s19_lightwell_crossbranch_awscli` in
+`modules/fundamental/src/correlation/test.rs` ingests the advisories the manifest
+lists (30 files, via the existing `ingest_scenario_advisories`), then walks the
+seven SBOMs and compares every surface against the same manifest entry. The
+manifest is advisory-attributed — `(advisory, flaw, status, fixed_versions)` — which
+is exactly the contract A–D implement, so the test asserts the contract rather than
+transcribing responses. Only the config differs from the other correlation
+scenarios: `recommend_patterns: [^(.+)\+rhlw\.[0-9]+$]`, so Lightwell's PEP 440
+rebuild is treated as a vendor rebuild the way `-redhat-<n>` is, which is what
+enables `Capability::Recommendations`.
+
+Surfaces covered per build, beyond the two the WIP checked:
+
+| Surface | Request | What it pins |
+|---|---|---|
+| Vulnerabilities tab | `GET /v3/sbom/{id}/advisory?include_resolved=true` | the whole status set |
+| Default view | `GET /v3/sbom/{id}/advisory` | the same set filtered to `affected` |
+| Package view | `GET /v3/purl/{purl}` | the flaw set of the package |
+| Analysis | `POST /v3/vulnerability/analyze` | the flaw set of the analysis |
+| List counts | `GET /v3/sbom?advisories=true` | affected findings counted by flaw |
+| Report | `POST /v3/purl/recommend/report` | recommended purl, advisory, addressed flaws |
+| Navigation | `GET /v3/vulnerability/{CVE}`, `GET /v3/advisory?q=document_id={bundle}` | both directions |
+
+Every one of them additionally refuses a `RHLW-` identifier as a flaw, which is
+the assertion the ticket is about. The count contract is checked against each
+build's own `affected` statuses, so C's SQL projection and B's read projection are
+held to the same number from opposite sides.
+
+**The test was shown to fail.** A manifest expectation was changed to a wrong
+version and the suite failed on the affected build with both sides printed; the
+manifest was then restored. Guard assertions keep the same failure mode honest: a
+manifest that stopped covering a remediated build, an unremediated build, or the
+subjects of the navigation checks fails before ingestion.
+
+**Discrepancies recorded, not resolved.** The README's tables are the reporter's
+description and are kept verbatim; where they disagree with the vendored documents
+the documents win, and the disagreements are now listed in the scenario README
+under "Where the tables above and the data disagree". Six were found, all
+attributable to the description rather than the implementation:
+
+- `lw_fixed` is `1.42.47+rhlw.1` in every row, but each bundle names its own base
+  rebuild (`1.42.61+rhlw.1`, `1.45.5+rhlw.1`, …).
+- `upstream_fixed` says `1.45.0`/`1.45.27`; the vendored OSV advisories record
+  `1.44.78`/`1.45.28`, which is why `1.45.5` and `1.45.26` report CVE-2026-18654
+  only.
+- `1.45.27` is described as affected by both CVEs with a `lw_fixed`; it is affected
+  by CVE-2026-18654 alone and no bundle covers it.
+- `1.45.26+rhlw.1` is described as `Applied` with an empty remediation; the report
+  recommends that same version under its bundle.
+- The CVE table leaves `affected` blank; both ranges are in the advisories.
+- "26 advisories with `introduced: "0"`" — one does.
+
+One description that looked wrong and is right: `1.42.46` shows `lw_fixed` while
+the report is empty. `RHLW-2026-25b237f54b4f9d3d` declares `introduced: "0"`, so
+the build is in range for the *flaws*; the recommendation still requires the exact
+base version, which `1.42.46` is not. B and the report's own rule agree, and the
+row stands as written.
+
+**Release check.** The fixtures are git-ignored by pattern (`.gitignore:12`) and
+force-added, so the scenario only proves it ships if it runs from a clone that has
+only what was committed; that is the final check below.
+
+Validation: `--lib` 570 passed, the three environmental
+`cvss_v4_score_after_migration` failures unchanged; `--test '*'` green (analysis 1,
+dataset 2, db 4, decompress 2, fundamental 83, lightwell 7, limit 2);
+`cargo fmt --all --check` clean; `cargo xtask precommit` exit 0 with no
+`openapi.yaml` diff (E adds no field).

@@ -84,3 +84,39 @@ SBOMs — one component per file (one-to-one mapping), CDX only:
 ## References
 - LW Advisories: `advisories/RHLW-2026-0312b1cf47b59afa.json`, `advisories/RHLW-2026-117e9d65cf818f64.json`, `advisories/RHLW-2026-1763f216d7094434.json`, `advisories/RHLW-2026-25b237f54b4f9d3d.json`, `advisories/RHLW-2026-3426680fa5972b01.json`, `advisories/RHLW-2026-34a6fbbb3613d57f.json`, `advisories/RHLW-2026-3a892da0cc13f73e.json`, `advisories/RHLW-2026-3c5ac26414ac9b77.json`, `advisories/RHLW-2026-44708ceba415ae26.json`, `advisories/RHLW-2026-48366294d4cd6593.json`, `advisories/RHLW-2026-5e763e72a48b6650.json`, `advisories/RHLW-2026-73097f6ce756a988.json`, `advisories/RHLW-2026-7855ffd3c771f84b.json`, `advisories/RHLW-2026-7b77032877fa1d4b.json`, `advisories/RHLW-2026-7ef969e7634c1976.json`, `advisories/RHLW-2026-8065eda6bc963fa9.json`, `advisories/RHLW-2026-97e929296ede7d05.json`, `advisories/RHLW-2026-99ebe1903e3c289b.json`, `advisories/RHLW-2026-9d28f6ff4e0d35fb.json`, `advisories/RHLW-2026-b608f5dfb93c6055.json`, `advisories/RHLW-2026-bbb99ad3c1b670f2.json`, `advisories/RHLW-2026-cb42e1f09802826e.json`, `advisories/RHLW-2026-eda2d09955a817e6.json`, `advisories/RHLW-2026-f46f3f0d8767776c.json`, `advisories/RHLW-2026-f4d5a89c4ea8ef6f.json`, `advisories/RHLW-2026-fd7a3ee0235c73d3.json`
 - Upstream CVE/GHSA: `advisories/CVE-2026-13769.cve.json` + `advisories/GHSA-wfp6-f47h-hxc3.json`, `advisories/CVE-2026-18654.cve.json` + `advisories/GHSA-hqvf-45jj-mccq.json`
+
+## Verified against the implementation (TC-7850)
+
+The sections above are the reporter's description of the scenario and are kept verbatim.
+`expected-remediation.json` is the machine-checked expectation: `s19_lightwell_crossbranch_awscli`
+in `modules/fundamental/src/correlation/test.rs` ingests the advisories the manifest lists and
+then asserts, build by build, what these requests answer:
+
+| Surface | Request | Asserted per build |
+|---|---|---|
+| Vulnerabilities tab | `GET /v3/sbom/{id}/advisory?include_resolved=true` | the full status set: advisory, flaw identifier, status, fixed versions |
+| Vulnerabilities tab, default view | `GET /v3/sbom/{id}/advisory` | the same set, `affected` only |
+| Package view | `GET /v3/purl/{purl}` | the same flaw identifiers |
+| Analysis | `POST /v3/vulnerability/analyze` | the same flaw identifiers |
+| List counts | `GET /v3/sbom?advisories=true` | affected findings counted by flaw, not by stored record |
+| Remediation report | `POST /v3/purl/recommend/report` | the recommended purl, its advisory and the flaws it addresses |
+| Navigation | `GET /v3/vulnerability/{CVE}`, `GET /v3/advisory?q=document_id={bundle}` | both directions between a CVE and the bundles that address it |
+
+A Lightwell record ID (`RHLW-…`) is never reported as a flaw on any of those surfaces; a build that
+a bundle applies to reports the CVEs that bundle addresses, attributed to the bundle.
+
+### Where the tables above and the data disagree
+
+These are observations about the vendored documents, not requirements — the fixtures were vendored
+verbatim, so where the description and the documents differ the documents win.
+
+| Table claim | What the vendored advisories and the implementation say |
+|---|---|
+| Every version shows `lw_fixed: [1.42.47+rhlw.1]` | Each bundle names its own rebuild: `1.42.61` → `1.42.61+rhlw.1`, `1.45.5` → `1.45.5+rhlw.1`, `1.45.26` → `1.45.26+rhlw.1`. Only `1.42.46`/`1.42.47` resolve to `1.42.47+rhlw.1`. |
+| `upstream_fixed: [1.45.0]` for CVE-2026-13769 and `[1.45.27]` for CVE-2026-18654 | The vendored OSV advisories record `fixed: 1.44.78` (`GHSA-wfp6-f47h-hxc3`) and `fixed: 1.45.28` (`GHSA-hqvf-45jj-mccq`); `1.45.0` and `1.45.27` are not ranges in this data. |
+| `1.45.5` and `1.45.26` are affected by both CVEs | Only `CVE-2026-18654`: `1.45.5` and `1.45.26` are above `1.44.78`. CVE-2026-13769 is reported for the `1.42.x` builds only. |
+| `1.45.27` is affected by both CVEs with `lw_fixed: [1.42.47+rhlw.1]` | One finding: `CVE-2026-18654`, `affected`, fixed in `1.45.28` (`1.45.27` is within `<= 1.45.27`). No Lightwell bundle covers `1.45.27`, so no `lw_fixed` at all. |
+| `1.45.26+rhlw.1` reports `Applied` (`lw_fixed: []`, remediation `applied`) | The report recommends `1.45.26+rhlw.1`, the same version, under `RHLW-2026-f46f3f0d8767776c`, addressing `CVE-2026-18654`; the tab reports that CVE as `fixed`. CVE-2026-13769 is not reported for this build. |
+| `1.42.46`: no LW remediation, but the tab still shows `lw_fixed` | Confirmed as written, and the two are consistent: `RHLW-2026-25b237f54b4f9d3d` declares `introduced: "0"`, so the build is in range for the report's *flaws* while the recommendation itself still requires the exact base version, which `1.42.46` is not. |
+| CVE table's `affected` column is `—` | `CVE-2026-13769` affects `awscli` `<= 1.44.77`, `CVE-2026-18654` affects it `<= 1.45.27` (`last_known_affected_version_range` in the vendored OSV advisories). |
+| "26 advisory(ies) with `introduced: "0"`" | One does — `RHLW-2026-25b237f54b4f9d3d`. The other 25 start at their own base version. |
