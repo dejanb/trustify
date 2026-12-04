@@ -9,6 +9,7 @@
 
 use std::{collections::BTreeSet, str::FromStr};
 
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use test_context::test_context;
 use test_log::test;
 use trustify_common::{
@@ -547,6 +548,90 @@ async fn analyze_reports_the_addressed_cves(ctx: &TrustifyContext) -> anyhow::Re
             "the bundle's range answers for {CVE_WITHOUT_DOCUMENT}: {identifiers:?}",
         );
     }
+
+    Ok(())
+}
+
+/// A second bundle that addresses the same CVEs, so deprecation can be varied per revision.
+const OTHER_BUNDLE: &str = "RHLW-2026-0312b1cf47b59afa";
+
+/// Marks an advisory document as deprecated, the state a superseded revision is left in.
+async fn deprecate(ctx: &TrustifyContext, document_id: &str) -> anyhow::Result<()> {
+    ctx.db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE advisory SET deprecated = true WHERE document_id = $1",
+            [document_id.into()],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The documents that answer for an identifier, or `None` when it is not an answer at all.
+async fn answering(
+    ctx: &TrustifyContext,
+    identifier: &str,
+    deprecation: Deprecation,
+) -> anyhow::Result<Option<BTreeSet<String>>> {
+    let service = VulnerabilityService::new(PaginationCache::for_test());
+    Ok(service
+        .fetch_vulnerability(identifier, deprecation, false, &ctx.db)
+        .await?
+        .map(|details| {
+            details
+                .advisories
+                .iter()
+                .map(|advisory| advisory.head.head.document_id.clone())
+                .collect()
+        }))
+}
+
+/// Deprecation decides whether a bundle answers at all, not only what the answer lists.
+///
+/// The existence check and the answer are decided by the same policy, so an identifier cannot be
+/// resolvable from a superseded revision and then answer with nothing.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn deprecated_bundles_do_not_answer(ctx: &TrustifyContext) -> anyhow::Result<()> {
+    ctx.ingest_documents([
+        format!("{S19}/advisories/{BUNDLE}.json"),
+        format!("{S19}/advisories/{OTHER_BUNDLE}.json"),
+    ])
+    .await?;
+
+    let both = Some(BTreeSet::from([
+        OTHER_BUNDLE.to_string(),
+        BUNDLE.to_string(),
+    ]));
+    assert_eq!(
+        answering(ctx, CVE_WITHOUT_DOCUMENT, Deprecation::Ignore).await?,
+        both,
+        "both live bundles answer for the CVE",
+    );
+
+    deprecate(ctx, BUNDLE).await?;
+    assert_eq!(
+        answering(ctx, CVE_WITHOUT_DOCUMENT, Deprecation::Ignore).await?,
+        Some(BTreeSet::from([OTHER_BUNDLE.to_string()])),
+        "a superseded revision must not answer",
+    );
+    assert_eq!(
+        answering(ctx, CVE_WITHOUT_DOCUMENT, Deprecation::Consider).await?,
+        both,
+        "a superseded revision still answers when deprecated documents are considered",
+    );
+
+    deprecate(ctx, OTHER_BUNDLE).await?;
+    assert_eq!(
+        answering(ctx, CVE_WITHOUT_DOCUMENT, Deprecation::Ignore).await?,
+        None,
+        "an identifier with no live document is not resolvable, rather than resolvable and empty",
+    );
+    assert_eq!(
+        answering(ctx, CVE_WITHOUT_DOCUMENT, Deprecation::Consider).await?,
+        both,
+        "the deprecated revisions answer when deprecated documents are considered",
+    );
 
     Ok(())
 }
