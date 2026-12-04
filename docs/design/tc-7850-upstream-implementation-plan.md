@@ -681,13 +681,12 @@ bundle's CVSS vector onto every CVE it addresses. One vector can cover several
 flaws, and nothing in the document says which of them it describes, so the copy
 invents per-flaw attribution. Only identity, status, version range, fixed versions
 and remediations are projected now; `scores` is cleared for a subject that expands
-and left alone for one that does not. The SQL half restricts `scored` to
-`a.source_vulnerability_id = a.reported_id`, and the three Rust sites use
-`Mapping::is_reported_under` to decide. Consequence, measured on S19: an addressed
-CVE with no document is `AffectedSeverity::Unknown` rather than carrying the
-bundle's severity — the honest answer, since no document scores it. The bundle's
-vector is still served at `/v3/vulnerability/{RHLW-…}` and on its own advisory
-records. Regression test `tests/lightwell.rs::scores_stay_on_the_bundle`, and the
+and left alone for one that does not. The SQL half keeps the bundle's scores out
+of the aggregate, and the Rust sites use `Mapping::is_reported_under` to decide.
+Consequence: an addressed CVE is described by its own available severity and is
+`AffectedSeverity::Unknown` when it has none, rather than carrying the bundle's.
+The bundle's vector is still served at `/v3/vulnerability/{RHLW-…}` and on its own
+advisory records. Regression test `tests/lightwell.rs::scores_stay_on_the_bundle`, and the
 existing `vuln::issue_1840` is what caught the version of F that cleared
 unconditionally: a CVE that does not expand must keep its own scores.
 
@@ -712,13 +711,51 @@ revisions of one flaw: the superseded revision stops answering, the live one sti
 answers, and with both deprecated the flaw is unresolvable rather than resolvable
 and empty.
 
-Validation after F/G/H: `--lib` 570 passed with only the three environmental
-`cvss_v4_score_after_migration` failures; `--test '*'` green (analysis 1, dataset
-2, db 4, decompress 2, fundamental 83, lightwell 9, limit 2); `cargo fmt --all
---check` clean; `cargo xtask precommit` exit 0 with no `openapi.yaml` diff.
+### Second review — R2.1 and R2.2 landed
+
+The count and deprecation findings passed independent review probes; F was
+incomplete in two places, both of them the same question asked of a path F did not
+touch.
+
+**R2.1 — v2 analyzes the same way v3 does.** `report_reported_identities_v2`
+cloned the whole `AnalysisAdvisory`, scores included, onto every projected CVE.
+v2 describes an assessment by its advisory rather than by a status, so the score
+to clear is the advisory's; it is now cleared under the same
+`Mapping::is_reported_under` gate, and a source that keeps its own identity keeps
+its scores. Regression test
+`tests/lightwell_score_regressions.rs::lightwell_analysis_v2_keeps_bundle_scores_off_projected_cves`
+covers both API versions at both `include_resolved` values, asserts the two CVE
+identities and non-empty assessments so dropping findings cannot pass it, and
+asserts the bundle still serves its own vector from its native record.
+
+**R2.2 — a projected finding keeps the target's own severity.** F excluded the
+bundle's scores from the aggregate but then reported `unknown` for a CVE whose own
+document states a severity — visible as a disagreement with the same page's
+`base_score`, which is loaded from `vulnerability.base_severity`. The aggregate
+now reads that column for a projected finding (`finding_severity` CTE), and only
+for one: an assessment that states the identifier itself is still scored by its
+own `advisory_vulnerability_score` rows, so direct-assessment scoring, the
+highest-severity rule, distinct-CVE counting, deprecation filtering and the
+package/context boundaries are unchanged. Regression test
+`tests/lightwell_score_regressions.rs::lightwell_severity_counts_use_the_cves_own_available_severity`
+asserts `{unknown: 2}` with the bundle and SBOM alone, then `{medium: 1,
+unknown: 1}` after the scored CVE document is ingested, with the fix version and
+the empty projected score collection held on both findings. This also corrects
+`scores_stay_on_the_bundle`, whose scenario ingests the whole S19 advisory set and
+so had asserted two unknown findings.
+
+Validation after F/G/H and R2: `--lib` 570 passed with only the three
+environmental `cvss_v4_score_after_migration` failures; `--test '*'` green
+(analysis 1, dataset 2, db 4, decompress 2, fundamental 83, lightwell 9,
+lightwell_score_regressions 2, limit 2); focused
+`--lib lightwell` 4 passed and `--lib vulnerability::upstream::test` 7 passed;
+`cargo fmt --all --check` clean; `cargo xtask precommit` exit 0 with no
+`openapi.yaml` diff.
 
 Open, deliberately: one CVE scored by one bundle could arguably be attributed.
 F copies nothing instead, because the rule "a projection carries no score" is
-checkable and the alternative needs a cardinality exception. The build-family
+checkable and the alternative needs a cardinality exception. R2.2 does not reopen
+it: `vulnerability.base_severity` is stored metadata about the target itself and
+says nothing about which bundle a vector belonged to. The build-family
 question in `docs/design/tc-7850-build-families-follow-up.md` also stays open and
 outside this change set.
