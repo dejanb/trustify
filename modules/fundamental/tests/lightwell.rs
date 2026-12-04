@@ -18,6 +18,7 @@ use trustify_common::{
     purl::Purl,
 };
 use trustify_module_fundamental::{
+    advisory::service::AdvisoryService,
     purl::service::PurlService,
     sbom::service::SbomService,
     vulnerability::{model::VulnerabilityHead, service::VulnerabilityService},
@@ -270,6 +271,165 @@ async fn the_stored_record_remains_addressable(ctx: &TrustifyContext) -> anyhow:
     assert!(ids.iter().any(|id| id == BUNDLE), "{ids:?}");
     assert!(ids.iter().any(|id| id == CVE_WITH_DOCUMENT), "{ids:?}");
     assert!(!ids.iter().any(|id| id == CVE_WITHOUT_DOCUMENT), "{ids:?}");
+
+    Ok(())
+}
+
+/// A CVE a bundle addresses is answerable even when no document of its own was ingested.
+///
+/// The flaw exists; only its document does not. The answer is assembled from the assessments
+/// stored under the bundle's key, and is described by nothing but its own identifier.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn a_cve_without_a_document_is_answered_by_the_bundle(
+    ctx: &TrustifyContext,
+) -> anyhow::Result<()> {
+    ingest(ctx).await?;
+    let service = VulnerabilityService::new(PaginationCache::for_test());
+
+    let details = service
+        .fetch_vulnerability(CVE_WITHOUT_DOCUMENT, Default::default(), false, &ctx.db)
+        .await?
+        .unwrap_or_else(|| panic!("{CVE_WITHOUT_DOCUMENT} is addressed by {BUNDLE}"));
+
+    assert_eq!(details.head.identifier, CVE_WITHOUT_DOCUMENT);
+    assert_eq!(
+        details.head.title, None,
+        "the bundle's summary describes the bundle, not the CVE",
+    );
+
+    let advisories = details
+        .advisories
+        .iter()
+        .map(|advisory| advisory.head.head.document_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        advisories,
+        vec![BUNDLE.to_string()],
+        "the bundle is the advisory that addresses the CVE",
+    );
+
+    // Asking for the bundle itself still answers with the bundle, not with the CVEs.
+    let bundle = service
+        .fetch_vulnerability(BUNDLE, Default::default(), false, &ctx.db)
+        .await?
+        .expect("the stored record must be addressable");
+    assert_eq!(bundle.head.identifier, BUNDLE);
+
+    Ok(())
+}
+
+/// The advisory side of the same identity: a bundle lists the CVEs it addresses.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn advisories_report_the_addressed_cves(ctx: &TrustifyContext) -> anyhow::Result<()> {
+    ingest(ctx).await?;
+    let service = AdvisoryService::new(PaginationCache::for_test());
+
+    // The summary list reports the identities, and names the record itself.
+    let summaries = service
+        .fetch_advisories(
+            Query {
+                q: format!("document_id={BUNDLE}"),
+                ..Default::default()
+            },
+            Paginated::default(),
+            Default::default(),
+            &ctx.db,
+        )
+        .await?;
+    let summary = summaries.items.first().expect("the bundle must be listed");
+    assert_eq!(summary.head.document_id, BUNDLE);
+    let reported = summary
+        .vulnerabilities
+        .iter()
+        .map(|vulnerability| {
+            (
+                vulnerability.head.identifier.clone(),
+                vulnerability.head.title.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        reported,
+        BTreeSet::from([
+            (CVE_WITH_DOCUMENT.to_string(), Some(CVE_TITLE.to_string())),
+            (CVE_WITHOUT_DOCUMENT.to_string(), None),
+        ]),
+        "the bundle reports the CVEs it addresses, described by their own data",
+    );
+
+    // The details report the same identities as the list.
+    let details = service
+        .fetch_advisory(Id::Uuid(summary.head.uuid), &ctx.db)
+        .await?
+        .expect("the bundle must be found");
+    let reported = details
+        .vulnerabilities
+        .iter()
+        .map(|vulnerability| {
+            (
+                vulnerability.head.head.identifier.clone(),
+                vulnerability.head.head.title.clone(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        reported,
+        BTreeSet::from([
+            (CVE_WITH_DOCUMENT.to_string(), Some(CVE_TITLE.to_string())),
+            (CVE_WITHOUT_DOCUMENT.to_string(), None),
+        ]),
+        "the details must report the same identities as the list",
+    );
+
+    Ok(())
+}
+
+/// Analyze selects assessments by package, so a bundle's range answers for the CVEs it addresses.
+#[test_context(TrustifyContext)]
+#[test(tokio::test)]
+async fn analyze_reports_the_addressed_cves(ctx: &TrustifyContext) -> anyhow::Result<()> {
+    ingest(ctx).await?;
+    let service = VulnerabilityService::new(PaginationCache::for_test());
+    let purl = "pkg:pypi/awscli@1.42.47";
+
+    for identifiers in [
+        // v3: one entry per reported vulnerability, whatever stored key answered for it.
+        service
+            .analyze_purls_v3([purl], &ctx.db, true)
+            .await?
+            .get(purl)
+            .map(|result| {
+                result
+                    .details
+                    .iter()
+                    .map(|details| details.head.identifier.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default(),
+        service
+            .analyze_purls_v2([purl], &ctx.db, true)
+            .await?
+            .get(purl)
+            .map(|result| {
+                result
+                    .details
+                    .iter()
+                    .map(|details| details.head.identifier.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default(),
+    ] {
+        assert!(
+            !identifiers.contains(BUNDLE),
+            "the bundle must not be reported as a vulnerability: {identifiers:?}",
+        );
+        assert!(
+            identifiers.contains(CVE_WITHOUT_DOCUMENT),
+            "the bundle's range answers for {CVE_WITHOUT_DOCUMENT}: {identifiers:?}",
+        );
+    }
 
     Ok(())
 }

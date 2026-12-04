@@ -513,3 +513,82 @@ Tests:
   identifiers the details report, `has_fix_versions` contains the CVE that only a
   bundle fixes, and still contains the stored record (the accepted counting
   contract) but not a CVE with no document.
+
+### D — landed
+
+A and C fixed what a CVE *answers with*; D makes the CVE *askable* and makes the
+advisory side report the same identities.
+
+**CVE → associations.** `upstream::associations` is now
+`stated_by ∪ addressed_by`: the assessments that state the identifier, plus the
+eligible bundles that address it. `addressed_by` is the mapping path A already
+had, gated by `Statement::is_remediation_bundle`, so only a bundle whose own
+record is the flaw (structural eligibility, `+ osv`) can answer for a CVE.
+
+**No stored row is not a 404.** `VulnerabilityService::fetch_vulnerability` still
+prefers the stored row. When there is none, it resolves through *`addressed_by`
+only* — never the union. `delete_vulnerability` removes the `vulnerability` row
+but leaves `advisory_vulnerability` behind, so a `stated_by`-aware fallback would
+resurrect a deleted CVE; that is `vulnerability::service::test::delete_vulnerability`,
+and it is why the fallback is asymmetric. An identifier with no record of its own
+and no bundle addressing it stays a 404.
+
+`VulnerabilityDetails::from_entity` no longer walks
+`vulnerability → advisory_vulnerability → advisory`. It builds the head, then
+`load_advisory_vulnerabilities` asks the identity policy which
+`(advisory, vulnerability)` pairs answer for the identifier, loads those rows, and
+loads the advisories in a second bulk query, sorting in Rust by
+`(document_id, labels->>'type', vulnerability_id)` — the join's original order.
+A CVE can therefore be answered from assessments stored under a bundle, and
+`from_addressed` produces the identifier-only head for one that has no document.
+
+**Statuses and scores stay pair-keyed.** `VulnerabilityAdvisorySummary::from_entities`
+and `VulnerabilityAdvisoryHead::from_entity` took a `vulnerability::Model` and
+filtered statuses and scores by `vulnerability_id` alone, which let one advisory's
+other CVEs leak in once an identifier could be answered by several pairs. They now
+take the identifier and filter on the full pair: `Expr::tuple(...).in_tuples(pairs)`
+for `purl_status`, and an `unnest($1::uuid[], $2::text[])` `EXISTS` for the two raw
+`product_status`/`cpe_status` queries. Parallel arrays bind values; nothing is
+interpolated. `SbomStatusCatcher` gained `vulnerability_id` because those rows now
+project it.
+
+**Advisory side.** `AdvisoryDetails::from_entity` and
+`AdvisorySummary::from_entities` both expand a bundle's stored link into the CVEs
+it addresses, in stored order, described by each CVE's own head (identifier-only
+when no row is stored). Scores are looked up on the *reported* pair, so a bundle's
+CVSS is never restated under a CVE.
+
+**Analyze.** Analyze selects assessments by package, so a bundle's range was only
+reachable under the bundle's own ID. It is now reported under the CVEs it addresses
+by a projection over the assembled statuses
+(`report_reported_identities` / `_v2`), keyed on
+`(status.advisory.uuid, status.vulnerability.identifier)` and reusing
+`Mapping::reported_heads`. Each status keeps the advisory, version range,
+remediation rows and scores it was assembled from — those are stored under the
+bundle's key, and the advisory is named in the status. An entry with no expanding
+status is returned unchanged, so the pass is inert without a bundle.
+
+Note that the number of entries does not change: a purl covered by both a CVE
+document and a bundle still reports two entries, as it did before this work — the
+bundle's entry is now headed by the CVE. Merging them would be a different
+(and unimplemented) decision about what an analyze entry means.
+
+Tests, all on the S19 fixtures:
+
+- `tests/lightwell.rs::a_cve_without_a_document_is_answered_by_the_bundle` — the
+  CVE has no document, is answered, is headed by its own identifier with no title,
+  names the bundle as the addressing advisory, and the bundle itself still answers
+  as the bundle.
+- `tests/lightwell.rs::advisories_report_the_addressed_cves` — the advisory list
+  and the advisory details report the same CVE set, described by their own data.
+- `tests/lightwell.rs::analyze_reports_the_addressed_cves` — v2 and v3 both report
+  the bundle's range for `pkg:pypi/awscli@1.42.47` under the CVE, never under
+  `RHLW-…`.
+- `vulnerability::service::test::delete_vulnerability` is the regression that pins
+  the asymmetric fallback.
+
+Validation: `cargo test -p trustify-module-fundamental --offline --lib` 569 passed
+with only the three environmental `cvss_v4_score_after_migration` failures (no
+`psql`/`pg_restore` on `PATH`); `--test '*'` all green; `clippy --all-targets
+--all-features` clean; `cargo xtask precommit` exit 0 with no `openapi.yaml` diff
+(D adds no field).

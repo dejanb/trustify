@@ -13,7 +13,10 @@ use crate::advisory::model::{AdvisoryHead, AdvisoryVulnerabilityHead};
 use crate::advisory::service::AdvisoryCatcher;
 use crate::common::model::ScoredVector;
 use crate::source_document::model::SourceDocument;
-use crate::vulnerability::model::VulnerabilityHead;
+use crate::vulnerability::{
+    model::VulnerabilityHead,
+    upstream::{self, Mapping, SourceKey},
+};
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct AdvisorySummary {
@@ -68,6 +71,18 @@ impl AdvisorySummary {
                 .or_default()
                 .push(score);
         }
+
+        // The identity policy decides what each advisory's vulnerability list reports, so load
+        // it for every stored assessment in this page at once.
+        let mapping = Mapping::load(
+            all_av
+                .iter()
+                .map(|av| (av.advisory_id, av.vulnerability_id.clone())),
+            tx,
+        )
+        .instrument(info_span!("load reported identities"))
+        .await?;
+        let heads = upstream::load_heads(&mapping.head_ids(), tx).await?;
 
         let mut av_by_advisory: HashMap<Uuid, Vec<advisory_vulnerability::Model>> = HashMap::new();
         let mut vuln_ids: HashSet<String> = HashSet::new();
@@ -142,29 +157,52 @@ impl AdvisorySummary {
                 .map(|v| v.as_slice())
                 .unwrap_or_default();
 
-            let vulnerabilities: Vec<AdvisoryVulnerabilityHead> = advisory_vulns
-                .iter()
-                .filter_map(|av| {
-                    let vuln = all_vulns.get(&av.vulnerability_id)?;
+            let all_scores = &scores_by_key;
+            let mut vulnerabilities: Vec<AdvisoryVulnerabilityHead> = Vec::new();
 
-                    let scores: Vec<ScoredVector> = scores_by_key
-                        .get(&(each.advisory.id, vuln.id.clone()))
-                        .map(|s| s.iter().cloned().map(ScoredVector::from).collect())
-                        .unwrap_or_default();
+            for av in advisory_vulns {
+                // A remediation bundle is an advisory *about* the CVEs it fixes, so it reports
+                // them rather than its own record ID, in the order it stored them.
+                let cves = mapping.reported_cves(&SourceKey::new(
+                    each.advisory.id,
+                    av.vulnerability_id.clone(),
+                ));
+                if !cves.is_empty() {
+                    for cve in cves {
+                        let scores = all_scores
+                            .get(&(each.advisory.id, cve.clone()))
+                            .map(|s| s.iter().cloned().map(ScoredVector::from).collect())
+                            .unwrap_or_default();
+                        let head = heads
+                            .get(cve)
+                            .cloned()
+                            .unwrap_or_else(|| VulnerabilityHead {
+                                identifier: cve.clone(),
+                                ..Default::default()
+                            });
+                        vulnerabilities.push(AdvisoryVulnerabilityHead { head, scores });
+                    }
+                    continue;
+                }
 
-                    let head = if vuln.title.is_some() {
-                        let description = all_descriptions.get(&vuln.id).cloned();
-                        VulnerabilityHead::from_vulnerability_entity_and_description(
-                            vuln,
-                            description,
-                        )
-                    } else {
-                        VulnerabilityHead::from_advisory_vulnerability_entity(av, vuln)
-                    };
+                let Some(vuln) = all_vulns.get(&av.vulnerability_id) else {
+                    continue;
+                };
 
-                    Some(AdvisoryVulnerabilityHead { head, scores })
-                })
-                .collect();
+                let scores = all_scores
+                    .get(&(each.advisory.id, vuln.id.clone()))
+                    .map(|s| s.iter().cloned().map(ScoredVector::from).collect())
+                    .unwrap_or_default();
+
+                let head = if vuln.title.is_some() {
+                    let description = all_descriptions.get(&vuln.id).cloned();
+                    VulnerabilityHead::from_vulnerability_entity_and_description(vuln, description)
+                } else {
+                    VulnerabilityHead::from_advisory_vulnerability_entity(av, vuln)
+                };
+
+                vulnerabilities.push(AdvisoryVulnerabilityHead { head, scores });
+            }
 
             summaries.push(AdvisorySummary {
                 head: AdvisoryHead::from_advisory(
