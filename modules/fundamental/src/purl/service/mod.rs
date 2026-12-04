@@ -1140,27 +1140,39 @@ impl PurlService {
             }
         }
         statuses.retain(|status| !suppressed.contains(&status.source_id));
-        statuses.sort_by(|a, b| {
-            (&a.vuln_id, &a.status_slug, &a.advisory_id).cmp(&(
-                &b.vuln_id,
-                &b.status_slug,
-                &b.advisory_id,
+        // Group and order by the identifier each assessment is reported under, so a remediation
+        // bundle forms one row per CVE it addresses rather than a row of its own.
+        let mut reported = statuses
+            .iter()
+            .flat_map(|status| {
+                upstream::display_ids(&status.vuln_id, &status.upstream)
+                    .into_iter()
+                    .map(move |id| (id, *status))
+            })
+            .collect::<Vec<_>>();
+        reported.sort_by(|(a, left), (b, right)| {
+            (a, &left.status_slug, &left.advisory_id).cmp(&(
+                b,
+                &right.status_slug,
+                &right.advisory_id,
             ))
         });
 
         RecommendEntry {
             package: package_str,
-            vulnerabilities: statuses
-                .chunk_by(|a, b| {
-                    a.vuln_id == b.vuln_id
-                        && a.status_slug == b.status_slug
-                        && a.advisory_id == b.advisory_id
+            vulnerabilities: reported
+                .chunk_by(|(a, left), (b, right)| {
+                    a == b
+                        && left.status_slug == right.status_slug
+                        && left.advisory_id == right.advisory_id
                 })
                 .map(|group| {
-                    let info = group[0];
+                    let (id, info) = &group[0];
                     let mut remediations = group
                         .iter()
-                        .flat_map(|status| RemediationSummary::from_entities(&status.remediations))
+                        .flat_map(|(_, status)| {
+                            RemediationSummary::from_entities(&status.remediations)
+                        })
                         .collect::<Vec<_>>();
                     // Content, not database IDs or source-row order, defines equivalence.
                     // Include every projected field, including internal remediation data.
@@ -1182,7 +1194,7 @@ impl PurlService {
                         other => VexStatus::Other(other.to_string()),
                     };
                     VulnerabilityStatus {
-                        id: info.vuln_id.clone(),
+                        id: id.to_string(),
                         status: Some(vex_status),
                         justification: None,
                         remediations,

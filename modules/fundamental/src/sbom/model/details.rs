@@ -8,7 +8,7 @@ use crate::{
         model::{SbomPackage, raw_sql},
         service::{SbomService, sbom::QueryCatcher},
     },
-    vulnerability::model::VulnerabilityHead,
+    vulnerability::{model::VulnerabilityHead, upstream},
 };
 use ::cpe::uri::OwnedUri;
 use sea_orm::{
@@ -530,6 +530,7 @@ impl SbomDetails {
         let advisories =
             SbomAdvisory::from_models(relevant_advisory_info, &scores_map, &fix_versions_map, tx)
                 .await?;
+        let advisories = SbomAdvisory::project_reported_identities(advisories, tx).await?;
 
         Ok(Some(SbomDetails {
             summary,
@@ -677,6 +678,56 @@ impl SbomAdvisory {
         }
 
         Ok(advisories.into_values().collect::<Vec<_>>())
+    }
+
+    /// Reports each status under the identifier it is reported under.
+    ///
+    /// See [`upstream`] for why a remediation bundle is stored under its own identifier and
+    /// reported under the CVEs it addresses. Statuses that keep their own identity are copied
+    /// unchanged, so this pass is inert unless a bundle is present.
+    async fn project_reported_identities<C: ConnectionTrait>(
+        advisories: Vec<Self>,
+        tx: &C,
+    ) -> Result<Vec<Self>, Error> {
+        let mapping = upstream::Mapping::load(
+            advisories.iter().flat_map(|advisory| {
+                advisory.status.iter().map(move |status| {
+                    (advisory.head.uuid, status.vulnerability.identifier.clone())
+                })
+            }),
+            tx,
+        )
+        .await?;
+        if mapping.head_ids().is_empty() {
+            return Ok(advisories);
+        }
+        let heads = upstream::load_heads(&mapping.head_ids(), tx).await?;
+
+        Ok(advisories
+            .into_iter()
+            .map(|mut advisory| {
+                let advisory_id = advisory.head.uuid;
+                advisory.status = advisory
+                    .status
+                    .into_iter()
+                    .flat_map(|status| {
+                        let key = upstream::SourceKey::new(
+                            advisory_id,
+                            status.vulnerability.identifier.clone(),
+                        );
+                        mapping
+                            .reported_heads(&key, &status.vulnerability, &heads)
+                            .into_iter()
+                            .map(|vulnerability| SbomStatus {
+                                vulnerability,
+                                ..status.clone()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                advisory
+            })
+            .collect())
     }
 }
 

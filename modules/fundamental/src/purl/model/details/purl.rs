@@ -10,7 +10,7 @@ use crate::{
         BasePurlHead, PurlHead, VersionedPurlHead, details::version_range::VersionRange,
     },
     sbom::{model::SbomHead, service::sbom::LicenseBasicInfo},
-    vulnerability::model::VulnerabilityHead,
+    vulnerability::{model::VulnerabilityHead, upstream},
 };
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, LoaderTrait,
@@ -600,7 +600,57 @@ impl PurlAdvisory {
             }
         }
 
-        Ok(results)
+        Self::project_reported_identities(results, tx).await
+    }
+
+    /// Reports each status under the identifier it is reported under.
+    ///
+    /// See [`upstream`] for why a remediation bundle is stored under its own identifier and
+    /// reported under the CVEs it addresses. Statuses that keep their own identity are copied
+    /// unchanged, so this pass is inert unless a bundle is present.
+    async fn project_reported_identities<C: ConnectionTrait>(
+        advisories: Vec<Self>,
+        tx: &C,
+    ) -> Result<Vec<Self>, Error> {
+        let mapping = upstream::Mapping::load(
+            advisories.iter().flat_map(|advisory| {
+                advisory.status.iter().map(move |status| {
+                    (advisory.head.uuid, status.vulnerability.identifier.clone())
+                })
+            }),
+            tx,
+        )
+        .await?;
+        if mapping.head_ids().is_empty() {
+            return Ok(advisories);
+        }
+        let heads = upstream::load_heads(&mapping.head_ids(), tx).await?;
+
+        Ok(advisories
+            .into_iter()
+            .map(|mut advisory| {
+                let advisory_id = advisory.head.uuid;
+                advisory.status = advisory
+                    .status
+                    .into_iter()
+                    .flat_map(|status| {
+                        let key = upstream::SourceKey::new(
+                            advisory_id,
+                            status.vulnerability.identifier.clone(),
+                        );
+                        mapping
+                            .reported_heads(&key, &status.vulnerability, &heads)
+                            .into_iter()
+                            .map(|vulnerability| PurlStatus {
+                                vulnerability,
+                                ..status.clone()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                advisory
+            })
+            .collect())
     }
 }
 
