@@ -3255,8 +3255,9 @@ async fn lightwell_preserves_redhat_recommendations(
     let input = "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final";
     let winner = "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final-redhat-00001";
     let cve = "CVE-2026-42579";
+    let redhat = "REVIEW-LIGHTWELL-RECOMMEND-001";
     ctx.ingest_json(minimal_csaf_vex(
-        "REVIEW-LIGHTWELL-RECOMMEND-001",
+        redhat,
         "Red Hat Review Product",
         &[("netty-codec-dns-redhat", winner)],
         &[(cve, "fixed", &[0])],
@@ -3282,15 +3283,34 @@ async fn lightwell_preserves_redhat_recommendations(
     .await?;
     let before = recommend(&app, &[input]).await;
     let before_report = recommend_report_req(&app, &[sbom_id]).await;
-    // Look the CVE up by ID: the order of `vulnerabilities` is not part of the contract.
-    let cve_status = |response: &Value| {
+    // Look the CVE up by advisory and status: one CVE can be reported by several advisories, so
+    // neither position nor a single row per ID is part of the contract.
+    let cve_status = |response: &Value, advisory: &str| {
         response["recommendations"][input][0]["vulnerabilities"]
             .as_array()
-            .and_then(|vulns| vulns.iter().find(|vuln| vuln["id"] == cve))
+            .and_then(|vulns| {
+                vulns.iter().find(|vuln| {
+                    vuln["id"] == cve
+                        && vuln["advisory_id"]
+                            .as_str()
+                            .is_some_and(|reported| reported.ends_with(advisory))
+                })
+            })
             .map(|vuln| vuln["status"].clone())
     };
+    let reported_ids = |response: &Value| -> Vec<String> {
+        response["recommendations"][input][0]["vulnerabilities"]
+            .as_array()
+            .map(|vulns| {
+                vulns
+                    .iter()
+                    .filter_map(|vuln| vuln["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     assert_eq!(before["recommendations"][input][0]["package"], winner);
-    assert_eq!(cve_status(&before), Some(Value::from("Fixed")));
+    assert_eq!(cve_status(&before, redhat), Some(Value::from("Fixed")));
     assert_eq!(before_report["packages"].as_array().unwrap().len(), 1);
 
     // When the unmodified Lightwell advisory for the same CVE and package is imported
@@ -3302,9 +3322,18 @@ async fn lightwell_preserves_redhat_recommendations(
     // Then the Red Hat recommendation and the report are unchanged
     assert_eq!(after["recommendations"][input][0]["package"], winner);
     assert_eq!(
-        cve_status(&after),
+        cve_status(&after, redhat),
         Some(Value::from("Fixed")),
         "Lightwell must not override another vendor's fixed assessment",
+    );
+    // The bundle's assessment is reported under the CVE it addresses, so the bundle itself is
+    // never listed as a vulnerability of its own.
+    assert!(
+        !reported_ids(&after)
+            .iter()
+            .any(|id| id.starts_with("RHLW-")),
+        "a remediation bundle must not be listed as a vulnerability: {:?}",
+        reported_ids(&after),
     );
     assert_eq!(after_report["packages"], before_report["packages"]);
     // Known gap, same as on main (#2833): the Lightwell range is stored on the base PURL, so

@@ -1,13 +1,15 @@
 use actix_web::test::TestRequest;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use test_context::test_context;
+use trustify_common::db::pagination_cache::PaginationCache;
 use trustify_test_context::{TrustifyContext, call::CallService};
 
 use crate::{
     purl::model::details::purl::{PurlDetails, StatusContext},
     sbom::model::details::SbomAdvisory,
-    test::caller,
+    test::{caller, caller_with},
     vulnerability::model::AnalysisResponseV3,
 };
 
@@ -1440,6 +1442,400 @@ async fn s18_crossproduct_curl_notaffected(
         "S18 CVE-2022-32207 correlation mismatches:\n{}",
         mismatches.join("\n")
     );
+
+    Ok(())
+}
+// ===========================================================================
+// S19: Lightwell cross-branch remediation (TC-7850)
+//
+// A Lightwell (`RHLW-…`) record is remediation-only: it states the CVEs it fixes in `upstream`,
+// and its `aliases` may name no CVE at all. Storing it under its own identifier keeps its
+// vendor-specific ranges out of the shared CVE status pool, where an `affected` range would
+// override another vendor's `fixed` assessment (TC-7423, #2833). Every CVE-centric read model
+// must therefore report the record's CVEs and never the record ID itself.
+//
+// The scenario follows `awscli` across two minor branches, one component per SBOM: builds below a
+// bundle's range, builds that bundle fixes, and a build already on the rebuilt version. Each SBOM
+// is compared against `expected-remediation.json`, which records what every surface must answer,
+// so the surfaces cannot drift apart from one another.
+//
+// `README.md` in the scenario records the reporter's observations. Where the ingested documents
+// disagree with it, the manifest follows the documents, and the README carries a note saying so.
+// ===========================================================================
+
+const S19: &str = "S19_lightwell_crossbranch_awscli";
+
+/// Scenario-wide expectations: the advisories to ingest, and what each SBOM must report.
+#[derive(Debug, serde::Deserialize)]
+struct S19Manifest {
+    advisories: Vec<String>,
+    sboms: BTreeMap<String, S19Sbom>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct S19Sbom {
+    /// The PURL of the SBOM's single component.
+    purl: String,
+    /// The statuses to report, each attributed to the advisory that stated it.
+    statuses: Vec<S19Status>,
+    /// The remediation to report, `None` when the package has none.
+    remediation: Option<S19Remediation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct S19Status {
+    advisory: String,
+    id: String,
+    status: String,
+    fixed_versions: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct S19Remediation {
+    recommended_purl: String,
+    advisory: String,
+    vulnerabilities: Vec<String>,
+}
+
+/// Whether an identifier names a Lightwell record rather than the flaw it remediates.
+fn is_record_id(identifier: &str) -> bool {
+    identifier.starts_with("RHLW-")
+}
+
+/// Orders statuses so the manifest and a response can be compared as sets.
+fn sort_statuses(statuses: &mut [S19Status]) {
+    statuses.sort_by(|a, b| {
+        (&a.advisory, &a.id, &a.status, &a.fixed_versions).cmp(&(
+            &b.advisory,
+            &b.id,
+            &b.status,
+            &b.fixed_versions,
+        ))
+    });
+}
+
+/// The flaws a set of statuses reports, without repeating one stated by several advisories.
+fn reported_ids(statuses: &[S19Status]) -> BTreeSet<String> {
+    statuses.iter().map(|status| status.id.clone()).collect()
+}
+
+/// Statuses as reported by `GET /api/v3/sbom/{id}/advisory`, attributed to the stating advisory.
+async fn sbom_advisory_statuses(
+    app: &impl CallService,
+    sbom_id: &str,
+    include_resolved: bool,
+) -> Vec<S19Status> {
+    let uri = if include_resolved {
+        format!("/api/v3/sbom/urn:uuid:{sbom_id}/advisory?include_resolved=true")
+    } else {
+        format!("/api/v3/sbom/urn:uuid:{sbom_id}/advisory")
+    };
+    let advisories: Vec<SbomAdvisory> = app
+        .call_and_read_body_json(TestRequest::get().uri(&uri).to_request())
+        .await;
+
+    advisories
+        .iter()
+        .flat_map(|advisory| {
+            advisory.status.iter().map(|status| S19Status {
+                advisory: advisory.head.identifier.clone(),
+                id: status.vulnerability.identifier.clone(),
+                status: status.status.clone(),
+                fixed_versions: status.fixed_versions.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Asserts that a surface reports exactly the expected statuses, and no record ID as a flaw.
+fn assert_statuses(actual: Vec<S19Status>, expected: &[S19Status], purl: &str, surface: &str) {
+    let mut actual = actual;
+    sort_statuses(&mut actual);
+    let mut wanted = expected.to_vec();
+    sort_statuses(&mut wanted);
+
+    for status in &actual {
+        assert!(
+            !is_record_id(&status.id),
+            "{purl}: {surface} listed a Lightwell record as a flaw: {actual:#?}",
+        );
+    }
+
+    assert_eq!(actual, wanted, "{purl}: {surface}");
+}
+
+/// The flaws a `GET /api/v3/purl/{key}` response reports.
+fn purl_details_ids(details: &PurlDetails) -> BTreeSet<String> {
+    details
+        .advisories
+        .iter()
+        .flat_map(|advisory| &advisory.status)
+        .map(|status| status.vulnerability.identifier.clone())
+        .collect()
+}
+
+/// The affected findings counted for an SBOM by `GET /api/v3/sbom?advisories=true`.
+async fn sbom_affected_counts(app: &impl CallService, sbom_id: &str) -> u64 {
+    let list: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/sbom?advisories=true&limit=100")
+                .to_request(),
+        )
+        .await;
+
+    let items = list["items"].as_array().expect("a paginated result");
+    let sbom = items
+        .iter()
+        .find(|item| item["id"] == format!("urn:uuid:{sbom_id}"))
+        .unwrap_or_else(|| panic!("{sbom_id} must be listed: {list:#?}"));
+
+    sbom["advisories"]
+        .as_object()
+        .unwrap_or_else(|| panic!("advisories must be requested: {sbom:#?}"))
+        .values()
+        .map(|count| count.as_u64().expect("a count"))
+        .sum()
+}
+
+/// `POST /api/v3/purl/recommend/report` over one SBOM.
+async fn post_recommend_report(app: &impl CallService, sbom_id: &uuid::Uuid) -> Value {
+    app.call_and_read_body_json(
+        TestRequest::post()
+            .uri("/api/v3/purl/recommend/report")
+            .set_json(json!({ "sbom_ids": [sbom_id] }))
+            .to_request(),
+    )
+    .await
+}
+
+#[test_context(TrustifyContext)]
+#[test_log::test(actix_web::test)]
+async fn s19_lightwell_crossbranch_awscli(ctx: &TrustifyContext) -> Result<(), anyhow::Error> {
+    let manifest: S19Manifest = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_WORKSPACE_ROOT"),
+        "/etc/test-data/scenarios/S19_lightwell_crossbranch_awscli/expected-remediation.json"
+    )))?;
+    // The scenario covers a build a bundle fixes, a build below every bundle's range, and a
+    // build already on the rebuilt version: a manifest that lost any of them would pass below
+    // while asserting almost nothing.
+    let bundle = "RHLW-2026-f46f3f0d8767776c";
+    let cve = "CVE-2026-18654";
+    assert!(
+        manifest
+            .sboms
+            .values()
+            .any(|sbom| sbom.remediation.is_some()),
+        "a remediated build must be covered",
+    );
+    assert!(
+        manifest
+            .sboms
+            .values()
+            .any(|sbom| sbom.remediation.is_none()),
+        "an unremediated build must be covered",
+    );
+    assert!(
+        manifest
+            .advisories
+            .contains(&format!("advisories/{bundle}.json")),
+        "the navigation checks below read {bundle}",
+    );
+    assert!(
+        manifest
+            .sboms
+            .values()
+            .flat_map(|sbom| &sbom.statuses)
+            .any(|status| status.id == cve),
+        "the navigation checks below read {cve}",
+    );
+
+    let advisories = manifest
+        .advisories
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    ingest_scenario_advisories(ctx, S19, &advisories).await?;
+
+    // Lightwell builds are `<base>+rhlw.<n>`, a vendor rebuild like `<base>-redhat-<n>`.
+    let app = caller_with(
+        ctx,
+        crate::Config {
+            recommend_patterns: vec![regex::Regex::new(r"^(.+)\+rhlw\.[0-9]+$")?],
+            ..Default::default()
+        },
+        PaginationCache::for_test(),
+    )
+    .await?;
+
+    for (file, expected) in &manifest.sboms {
+        let sbom_id = ctx
+            .ingest_document(format!("scenarios/{S19}/{file}"))
+            .await?
+            .id;
+        let sbom_uuid = uuid::Uuid::parse_str(&sbom_id)?;
+        let flaws = reported_ids(&expected.statuses);
+
+        // The vulnerability list names the CVEs a bundle remediates, attributed to the bundle,
+        // and never the bundle's own record ID.
+        let resolved = sbom_advisory_statuses(&app, &sbom_id, true).await;
+        assert_statuses(
+            resolved,
+            &expected.statuses,
+            &expected.purl,
+            "GET /sbom/{id}/advisory?include_resolved=true",
+        );
+
+        // The default view answers for the same flaws: only the status filter differs.
+        let affected = expected
+            .statuses
+            .iter()
+            .filter(|status| status.status == "affected")
+            .cloned()
+            .collect::<Vec<_>>();
+        let default = sbom_advisory_statuses(&app, &sbom_id, false).await;
+        assert_statuses(
+            default,
+            &affected,
+            &expected.purl,
+            "GET /sbom/{id}/advisory",
+        );
+
+        // The PURL answer reports the same flaws as the SBOM answer.
+        let details = get_purl_details(&app, &expected.purl).await;
+        let reported = purl_details_ids(&details);
+        assert!(
+            !reported.iter().any(|id| is_record_id(id)),
+            "{}: GET /purl listed a Lightwell record as a flaw: {reported:#?}",
+            expected.purl,
+        );
+        assert_eq!(reported, flaws, "{}: GET /purl", expected.purl);
+
+        // And so does analysis, which selects assessments by package.
+        let analyzed = post_analyze(&app, &[&expected.purl]).await;
+        let analyzed = analyze_cves(&analyzed, &expected.purl)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !analyzed.iter().any(|id| is_record_id(id)),
+            "{}: POST /vulnerability/analyze listed a Lightwell record as a flaw: {analyzed:#?}",
+            expected.purl,
+        );
+        assert_eq!(
+            analyzed, flaws,
+            "{}: POST /vulnerability/analyze",
+            expected.purl,
+        );
+
+        // The list counts affected findings by the same identity, in SQL, before any status is
+        // loaded: a bundle-backed flaw is counted once, under its CVE.
+        assert_eq!(
+            sbom_affected_counts(&app, &sbom_id).await,
+            reported_ids(&affected).len() as u64,
+            "{}: GET /sbom?advisories=true",
+            expected.purl,
+        );
+
+        // The report either recommends the Lightwell rebuild, naming the flaws it fixes...
+        let report = post_recommend_report(&app, &sbom_uuid).await;
+        let packages = report["packages"].as_array().expect("packages");
+        match &expected.remediation {
+            Some(remediation) => {
+                assert_eq!(packages.len(), 1, "{}: {report:#?}", expected.purl);
+                let package = &packages[0];
+                // Bounds are returned as URLs, so `+` arrives percent-encoded.
+                assert_eq!(
+                    urlencoding::decode(package["purl"].as_str().expect("a purl"))?,
+                    expected.purl,
+                );
+                assert_eq!(
+                    urlencoding::decode(package["recommended_purl"].as_str().expect("a purl"))?,
+                    remediation.recommended_purl,
+                );
+                assert_eq!(package["advisory_id"], remediation.advisory.as_str());
+                let fixed = package["vulnerabilities"]
+                    .as_array()
+                    .expect("vulnerabilities")
+                    .iter()
+                    .map(|id| id.as_str().expect("an identifier").to_string())
+                    .collect::<BTreeSet<_>>();
+                assert!(
+                    !fixed.iter().any(|id| is_record_id(id)),
+                    "{}: the report listed a Lightwell record as a flaw: {fixed:#?}",
+                    expected.purl,
+                );
+                assert_eq!(
+                    fixed,
+                    remediation.vulnerabilities.iter().cloned().collect(),
+                    "{}: POST /purl/recommend/report",
+                    expected.purl,
+                );
+            }
+            // ...or reports none.
+            None => assert!(
+                packages.is_empty(),
+                "{}: expected no remediation, got {report:#?}",
+                expected.purl
+            ),
+        }
+    }
+
+    // Navigation holds in both directions: the CVEs answer, naming the bundles that address
+    // them, and a bundle answers, naming the CVEs it addresses.
+    let vulnerability: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/vulnerability/{cve}"))
+                .to_request(),
+        )
+        .await;
+    assert_eq!(vulnerability["identifier"], cve);
+    let advisories = vulnerability["advisories"]
+        .as_array()
+        .expect("advisories")
+        .iter()
+        .map(|advisory| advisory["document_id"].as_str().expect("a document_id"))
+        .collect::<BTreeSet<_>>();
+    for document in ["GHSA-hqvf-45jj-mccq", bundle] {
+        assert!(
+            advisories.contains(document),
+            "{cve} must be answered by {document}: {advisories:#?}",
+        );
+    }
+
+    // The stored record stays addressable under its own identifier.
+    let record: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/vulnerability/{bundle}"))
+                .to_request(),
+        )
+        .await;
+    assert_eq!(record["identifier"], bundle);
+
+    // The advisory side of the same identity: the bundle reports the CVEs it addresses.
+    let list: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/advisory?q=document_id={bundle}"))
+                .to_request(),
+        )
+        .await;
+    let summary = &list["items"][0];
+    assert_eq!(summary["document_id"], bundle);
+    let stated = summary["vulnerabilities"]
+        .as_array()
+        .expect("vulnerabilities")
+        .iter()
+        .map(|vulnerability| {
+            vulnerability["identifier"]
+                .as_str()
+                .expect("an identifier")
+                .to_string()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(stated, BTreeSet::from([cve.to_string()]), "{summary:#?}");
 
     Ok(())
 }
