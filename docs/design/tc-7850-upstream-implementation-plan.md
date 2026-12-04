@@ -494,9 +494,10 @@ The SQL form of the policy lives next to the Rust one, in
 `raw_sql::batch_severity_counts_sql` gains the CTE and an `affected_reported` step
 that resolves the reported ID before aggregation; `scored` then partitions by
 `reported_id` while joining `advisory_vulnerability_score` on the *source* pair, so
-a score keeps its provenance and a CVE reported by several bundles takes the
-highest severity among them. `vulnerability/service/mod.rs` uses `reported_under`
-in its `has_fix_versions` expression.
+a score keeps its provenance. (F later restricted that join to a subject that is
+its own source, because a bundle's vector is not a statement about the CVEs it
+addresses; see the review findings below.) `vulnerability/service/mod.rs` uses
+`reported_under` in its `has_fix_versions` expression.
 
 No cache-key change: C adds no query input. It changes what existing inputs mean.
 
@@ -563,10 +564,11 @@ reachable under the bundle's own ID. It is now reported under the CVEs it addres
 by a projection over the assembled statuses
 (`report_reported_identities` / `_v2`), keyed on
 `(status.advisory.uuid, status.vulnerability.identifier)` and reusing
-`Mapping::reported_heads`. Each status keeps the advisory, version range,
-remediation rows and scores it was assembled from — those are stored under the
-bundle's key, and the advisory is named in the status. An entry with no expanding
-status is returned unchanged, so the pass is inert without a bundle.
+`Mapping::reported_heads`. Each status keeps the advisory, version range and
+remediation rows it was assembled from — those are stored under the bundle's key,
+and the advisory is named in the status. (F later stopped copying the scores: see
+the review findings below.) An entry with no expanding status is returned
+unchanged, so the pass is inert without a bundle.
 
 Note that the number of entries does not change: a purl covered by both a CVE
 document and a bundle still reports two entries, as it did before this work — the
@@ -666,3 +668,57 @@ Validation: `--lib` 570 passed, the three environmental
 dataset 2, db 4, decompress 2, fundamental 83, lightwell 7, limit 2);
 `cargo fmt --all --check` clean; `cargo xtask precommit` exit 0 with no
 `openapi.yaml` diff (E adds no field).
+
+### Review findings — landed
+
+A review of the branch read the same contract against itself:
+`docs/design/tc-7850-pr3-review.md`. All three findings were accepted; each is its
+own commit with its own regression test, and each test was shown to fail before the
+fix.
+
+**F — a score belongs to the record that stated it.** The projection carried a
+bundle's CVSS vector onto every CVE it addresses. One vector can cover several
+flaws, and nothing in the document says which of them it describes, so the copy
+invents per-flaw attribution. Only identity, status, version range, fixed versions
+and remediations are projected now; `scores` is cleared for a subject that expands
+and left alone for one that does not. The SQL half restricts `scored` to
+`a.source_vulnerability_id = a.reported_id`, and the three Rust sites use
+`Mapping::is_reported_under` to decide. Consequence, measured on S19: an addressed
+CVE with no document is `AffectedSeverity::Unknown` rather than carrying the
+bundle's severity — the honest answer, since no document scores it. The bundle's
+vector is still served at `/v3/vulnerability/{RHLW-…}` and on its own advisory
+records. Regression test `tests/lightwell.rs::scores_stay_on_the_bundle`, and the
+existing `vuln::issue_1840` is what caught the version of F that cleared
+unconditionally: a CVE that does not expand must keep its own scores.
+
+**G — an advisory's size is the number of vulnerabilities it reports.** The count
+came from `find_linked(...).count()`, i.e. stored links, while the answer is built
+from reported identities: one link, two CVEs, an advisory that lists two and claims
+one. `upstream::reported_count` unions `display_ids` per link, so the count is
+computed by the same policy that decides the identities and a listing cannot
+disagree with its own size. Regression test: the bundle's
+`number_of_vulnerabilities` is 2 in
+`tests/lightwell.rs::a_cve_without_a_document_is_answered_by_the_bundle`.
+
+**H — deprecation decides existence, not only content.** Existence was checked
+against every document addressing an identifier, while the answer filtered
+deprecated ones afterwards, so a flaw reachable only through a deprecated bundle
+answered 200 with no advisories under the default `Ignore`. `associations`,
+`stated_by` and `addressed_by` now take the `Deprecation` policy; `stated_by` loads
+documents only when a policy needs them, and the filter in
+`load_advisory_vulnerabilities` stays as a second gate. Regression test
+`tests/lightwell.rs::deprecated_bundles_do_not_answer` varies the policy across two
+revisions of one flaw: the superseded revision stops answering, the live one still
+answers, and with both deprecated the flaw is unresolvable rather than resolvable
+and empty.
+
+Validation after F/G/H: `--lib` 570 passed with only the three environmental
+`cvss_v4_score_after_migration` failures; `--test '*'` green (analysis 1, dataset
+2, db 4, decompress 2, fundamental 83, lightwell 9, limit 2); `cargo fmt --all
+--check` clean; `cargo xtask precommit` exit 0 with no `openapi.yaml` diff.
+
+Open, deliberately: one CVE scored by one bundle could arguably be attributed.
+F copies nothing instead, because the rule "a projection carries no score" is
+checkable and the alternative needs a cardinality exception. The build-family
+question in `docs/design/tc-7850-build-families-follow-up.md` also stays open and
+outside this change set.
