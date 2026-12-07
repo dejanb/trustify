@@ -15,6 +15,7 @@ use crate::{
             r#type::TypeSummary,
         },
     },
+    vulnerability::upstream::{self, Mapping, SourceKey},
 };
 use regex::Regex;
 use sea_orm::{
@@ -39,8 +40,7 @@ use trustify_common::{
     purl::{Purl, PurlErr},
 };
 use trustify_entity::{
-    advisory, advisory_vulnerability_upstream, base_purl, license, organization,
-    package_relates_to_package, purl_status,
+    advisory, base_purl, license, organization, package_relates_to_package, purl_status,
     qualified_purl::{self, CanonicalPurl},
     relationship::Relationship,
     remediation, remediation_purl_status, sbom, sbom_crypto, sbom_license_expanded, sbom_node,
@@ -74,9 +74,10 @@ struct StatusInfo {
     csaf: bool,
     /// The advisory identifier that reported this status, used for report provenance.
     advisory_id: Option<String>,
-    /// The `CVE-` upstream IDs referred to by (advisory, vulnerability), sorted and deduplicated.
-    /// A distribution's record (e.g. Red Hat Lightwell) lists the CVEs it addresses only there;
-    /// empty when there are none, so reports fall back to the vulnerability ID.
+    /// The CVEs an eligible remediation bundle is reported under, sorted and deduplicated.
+    ///
+    /// Empty when the assessment is reported under `vuln_id`: either it states a vulnerability of
+    /// its own, or it is a bundle that addresses no CVE. See the `upstream` module.
     upstream: Vec<String>,
 }
 
@@ -963,25 +964,15 @@ impl PurlService {
                 .collect::<HashMap<_, _>>();
             let remediations = Self::load_remediations(&status_models, connection).await?;
 
-            // The `CVE-` upstream IDs of the batch's (advisory, vulnerability) pairs, in one
-            // query: the report shows them instead of a distribution's record ID.
-            let mut upstream_cves = HashMap::<(Uuid, String), BTreeSet<String>>::new();
-            let advisory_ids = batch
-                .iter()
-                .map(|row| row.status.advisory_id)
-                .collect::<HashSet<_>>();
-            for link in advisory_vulnerability_upstream::Entity::find()
-                .filter(advisory_vulnerability_upstream::Column::AdvisoryId.is_in(advisory_ids))
-                .all(connection)
-                .await?
-            {
-                if link.upstream_id.starts_with("CVE-") {
-                    upstream_cves
-                        .entry((link.advisory_id, link.vulnerability_id))
-                        .or_default()
-                        .insert(link.upstream_id);
-                }
-            }
+            // The identity each status is reported under: a remediation bundle is reported under
+            // the CVEs it addresses, everything else under the ID it is stored on.
+            let mapping = Mapping::load(
+                batch
+                    .iter()
+                    .map(|row| (row.status.advisory_id, row.status.vulnerability_id.clone())),
+                connection,
+            )
+            .await?;
 
             for (((vuln, advisory), ps), rems) in vulns
                 .into_iter()
@@ -1011,10 +1002,9 @@ impl PurlService {
                         .labels
                         .get("type")
                         .is_some_and(|value| value == "csaf");
-                    let upstream = upstream_cves
-                        .get(&(advisory.id, v.id.clone()))
-                        .map(|ids| ids.iter().cloned().collect())
-                        .unwrap_or_default();
+                    let upstream = mapping
+                        .reported_cves(&SourceKey::new(advisory.id, v.id.clone()))
+                        .to_vec();
                     statuses_by_vp
                         .entry(ps.winner_versioned_purl_id)
                         .or_default()
@@ -1150,27 +1140,39 @@ impl PurlService {
             }
         }
         statuses.retain(|status| !suppressed.contains(&status.source_id));
-        statuses.sort_by(|a, b| {
-            (&a.vuln_id, &a.status_slug, &a.advisory_id).cmp(&(
-                &b.vuln_id,
-                &b.status_slug,
-                &b.advisory_id,
+        // Group and order by the identifier each assessment is reported under, so a remediation
+        // bundle forms one row per CVE it addresses rather than a row of its own.
+        let mut reported = statuses
+            .iter()
+            .flat_map(|status| {
+                upstream::display_ids(&status.vuln_id, &status.upstream)
+                    .into_iter()
+                    .map(move |id| (id, *status))
+            })
+            .collect::<Vec<_>>();
+        reported.sort_by(|(a, left), (b, right)| {
+            (a, &left.status_slug, &left.advisory_id).cmp(&(
+                b,
+                &right.status_slug,
+                &right.advisory_id,
             ))
         });
 
         RecommendEntry {
             package: package_str,
-            vulnerabilities: statuses
-                .chunk_by(|a, b| {
-                    a.vuln_id == b.vuln_id
-                        && a.status_slug == b.status_slug
-                        && a.advisory_id == b.advisory_id
+            vulnerabilities: reported
+                .chunk_by(|(a, left), (b, right)| {
+                    a == b
+                        && left.status_slug == right.status_slug
+                        && left.advisory_id == right.advisory_id
                 })
                 .map(|group| {
-                    let info = group[0];
+                    let (id, info) = &group[0];
                     let mut remediations = group
                         .iter()
-                        .flat_map(|status| RemediationSummary::from_entities(&status.remediations))
+                        .flat_map(|(_, status)| {
+                            RemediationSummary::from_entities(&status.remediations)
+                        })
                         .collect::<Vec<_>>();
                     // Content, not database IDs or source-row order, defines equivalence.
                     // Include every projected field, including internal remediation data.
@@ -1192,7 +1194,7 @@ impl PurlService {
                         other => VexStatus::Other(other.to_string()),
                     };
                     VulnerabilityStatus {
-                        id: info.vuln_id.clone(),
+                        id: id.to_string(),
                         status: Some(vex_status),
                         justification: None,
                         remediations,
@@ -1572,15 +1574,9 @@ impl PurlService {
                 .into_iter()
                 .filter(|info| matches!(info.status_slug.as_str(), "fixed" | "not_affected"))
             {
-                // A distribution's record lists the CVEs it addresses in `upstream`: show those
-                // instead of its record ID, falling back to the ID when there is no CVE. A status
-                // keyed on a CVE keeps it: `upstream` names *other* vulnerabilities, so
-                // substituting it would replace what a CVE-aliased record is about.
-                let ids = if info.upstream.is_empty() || info.vuln_id.starts_with("CVE-") {
-                    std::iter::once(info.vuln_id.clone()).collect::<Vec<_>>()
-                } else {
-                    info.upstream.clone()
-                };
+                // A remediation bundle is reported under the CVEs it addresses, everything else
+                // under the ID its assessment is stored on. See the `upstream` module.
+                let ids = upstream::display_ids(&info.vuln_id, &info.upstream);
                 resolved_groups
                     .entry((info.status_slug.clone(), info.advisory_id.clone()))
                     .or_default()
