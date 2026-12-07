@@ -744,6 +744,21 @@ the empty projected score collection held on both findings. This also corrects
 `scores_stay_on_the_bundle`, whose scenario ingests the whole S19 advisory set and
 so had asserted two unknown findings.
 
+### Consumers — the display follows the same rule
+
+The same question has a third consumer outside this repository. `trustify-ui`
+decided a finding's severity from its `scores` collection alone, so an addressed
+CVE whose document states a severity, and whose `scores` this projection empties
+on purpose, rendered as `Unknown` in the vulnerability list and sorted as zero.
+The server is right and the client was reading the wrong field: a finding is
+described by the severity of the vulnerability it reports on. `VulnerabilityHead`
+already carries that as `base_score`, so the fix needs no API change and no new
+field — `guacsec/trustify-ui#1518` takes the severity from `base_score` when no
+assessment states one, and only the severity: a bundle's vector still describes
+the bundle, so no score is synthesised for the vector-shaped fields that the
+score breakdown reads. `base_score` is `None` when the CVE has no document, which
+correctly stays `Unknown`.
+
 Validation after F/G/H and R2: `--lib` 570 passed with only the three
 environmental `cvss_v4_score_after_migration` failures; `--test '*'` green
 (analysis 1, dataset 2, db 4, decompress 2, fundamental 83, lightwell 9,
@@ -756,6 +771,10 @@ Open, deliberately: one CVE scored by one bundle could arguably be attributed.
 F copies nothing instead, because the rule "a projection carries no score" is
 checkable and the alternative needs a cardinality exception. R2.2 does not reopen
 it: `vulnerability.base_severity` is stored metadata about the target itself and
-says nothing about which bundle a vector belonged to. The build-family
-question in `docs/design/tc-7850-build-families-follow-up.md` also stays open and
-outside this change set.
+says nothing about which bundle a vector belonged to.
+
+The build-family question also stays open and outside this change set: a bundle
+whose range spans several rebuilds answers for one build at a time, and whether a
+finding should inherit a sibling build's fix is a producer-side contract, not
+something this projection should infer. It is written up separately as a
+follow-up scope proposal and is not part of this pull request.
