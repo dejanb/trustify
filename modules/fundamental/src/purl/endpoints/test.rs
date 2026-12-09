@@ -3513,6 +3513,243 @@ async fn report_keeps_cve_keyed_ids_when_upstream_differs(
     Ok(())
 }
 
+/// A distribution's remediation record keeps the CVE rows of the build it names off the
+/// package page (TC-7850): the record — the build's own supplier — states the remediated
+/// build carries the fixes for the CVEs it addresses, so their `affected` rows, and the
+/// record's own row, are noise there. The base build keeps every row.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn purl_details_distribution_record_remediated_build(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given the Lightwell record for netty-codec-dns, fixed in `4.1.132.Final-rhlw-00002`,
+    // addressing CVE-2026-42579 (a public advisory from lightwell-osv)
+    ctx.ingest_document("osv/RHLW-2026-02416b185203289c.json")
+        .await?;
+    // And the upstream GHSA's OSV record, keying CVE-2026-42579 affected below 4.1.133.Final
+    let mut ghsa: Value = serde_json::from_slice(
+        &trustify_test_context::document_bytes("osv/RHLW-2026-02416b185203289c.json").await?,
+    )?;
+    ghsa["id"] = json!("GHSA-cm33-6792-r9fm");
+    ghsa["aliases"] = json!(["CVE-2026-42579"]);
+    ghsa["upstream"] = json!([]);
+    ghsa["references"] = json!([]);
+    ghsa["affected"][0]["package"]["ecosystem"] = json!("Maven");
+    ghsa["affected"][0]["versions"] = json!([]);
+    ghsa["affected"][0]["database_specific"] = Value::Null;
+    ghsa["affected"][0]["ranges"] = json!([{
+        "type": "ECOSYSTEM",
+        "events": [{"introduced": "0"}, {"fixed": "4.1.133.Final"}],
+    }]);
+    ctx.ingest_json(ghsa).await?;
+    // And the base build and the remediated build
+    for version in ["4.1.132.Final", "4.1.132.Final-rhlw-00002"] {
+        ctx.graph
+            .ingest_qualified_package(
+                &Purl::from_str(&format!("pkg:maven/io.netty/netty-codec-dns@{version}"))?,
+                &ctx.db,
+            )
+            .await?;
+    }
+
+    let app = caller(ctx).await?;
+
+    let search: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/purl?q=netty-codec-dns")
+                .to_request(),
+        )
+        .await;
+    let items = search["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "both builds are known: {search:#?}");
+    let uuid_of = |suffix: &str| {
+        items
+            .iter()
+            .find(|item| {
+                item["purl"]
+                    .as_str()
+                    .is_some_and(|purl| purl.ends_with(suffix))
+            })
+            .map(|item| item["uuid"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("no purl ends with {suffix}: {search:#?}"))
+    };
+
+    // When reading the package page of the remediated build
+    let remediated: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{}", uuid_of("rhlw-00002")))
+                .to_request(),
+        )
+        .await;
+
+    // Then no advisory states anything about it
+    assert_eq!(
+        remediated["advisories"],
+        json!([]),
+        "the remediated build carries the fixes the record states: {remediated:#?}"
+    );
+
+    // And the base build keeps the upstream CVE row and the Lightwell record's row
+    let base: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{}", uuid_of("4.1.132.Final")))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = base["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["vulnerability"]["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "CVE-2026-42579|affected".to_string(),
+            "RHLW-2026-02416b185203289c|affected".to_string(),
+        ]),
+        "the base build keeps every row: {base:#?}"
+    );
+
+    Ok(())
+}
+
+/// The rule is about distribution records, not about a vendor prefix: an ordinary OSV
+/// record — no CVE alias, a plain ecosystem, a non-Lightwell ID — that names the CVEs it
+/// addresses in `upstream` is stored and treated the same way.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn purl_details_distribution_record_any_producer(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given an ordinary OSV remediation record of another producer, keyed under its own
+    // ID, addressing CVE-2099-4242 and fixed in `2.0.0.acme-1`
+    let mut record: Value = serde_json::from_slice(
+        &trustify_test_context::document_bytes("osv/RHLW-2026-02416b185203289c.json").await?,
+    )?;
+    record["id"] = json!("ACME-2099-0001");
+    record["upstream"] = json!(["CVE-2099-4242"]);
+    record["references"] = json!([]);
+    record["affected"][0]["package"]["ecosystem"] = json!("Maven");
+    record["affected"][0]["package"]["name"] = json!("org.acme:acme-lib");
+    record["affected"][0]["package"]["purl"] = json!("pkg:maven/org.acme/acme-lib");
+    record["affected"][0]["versions"] = json!([]);
+    record["affected"][0]["database_specific"] = Value::Null;
+    record["affected"][0]["ranges"] = json!([{
+        "type": "ECOSYSTEM",
+        "events": [{"introduced": "2.0.0"}, {"fixed": "2.0.0.acme-1"}],
+    }]);
+    ctx.ingest_json(record).await?;
+    // And the upstream GHSA's OSV record, keying CVE-2099-4242 affected below 2.1.0
+    let mut ghsa: Value = serde_json::from_slice(
+        &trustify_test_context::document_bytes("osv/RHLW-2026-02416b185203289c.json").await?,
+    )?;
+    ghsa["id"] = json!("GHSA-2099-4242-0001");
+    ghsa["aliases"] = json!(["CVE-2099-4242"]);
+    ghsa["upstream"] = json!([]);
+    ghsa["references"] = json!([]);
+    ghsa["affected"][0]["package"]["ecosystem"] = json!("Maven");
+    ghsa["affected"][0]["package"]["name"] = json!("org.acme:acme-lib");
+    ghsa["affected"][0]["package"]["purl"] = json!("pkg:maven/org.acme/acme-lib");
+    ghsa["affected"][0]["versions"] = json!([]);
+    ghsa["affected"][0]["database_specific"] = Value::Null;
+    ghsa["affected"][0]["ranges"] = json!([{
+        "type": "ECOSYSTEM",
+        "events": [{"introduced": "0"}, {"fixed": "2.1.0"}],
+    }]);
+    ctx.ingest_json(ghsa).await?;
+    // And the base build and the remediated build
+    for version in ["2.0.0", "2.0.0.acme-1"] {
+        ctx.graph
+            .ingest_qualified_package(
+                &Purl::from_str(&format!("pkg:maven/org.acme/acme-lib@{version}"))?,
+                &ctx.db,
+            )
+            .await?;
+    }
+
+    let app = caller(ctx).await?;
+
+    let search: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/purl?q=acme-lib")
+                .to_request(),
+        )
+        .await;
+    let items = search["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "both builds are known: {search:#?}");
+    let uuid_of = |suffix: &str| {
+        items
+            .iter()
+            .find(|item| {
+                item["purl"]
+                    .as_str()
+                    .is_some_and(|purl| purl.ends_with(suffix))
+            })
+            .map(|item| item["uuid"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("no purl ends with {suffix}: {search:#?}"))
+    };
+
+    // When reading the package page of the remediated build
+    let remediated: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{}", uuid_of("acme-1")))
+                .to_request(),
+        )
+        .await;
+
+    // Then no advisory states anything about it: no producer prefix was involved
+    assert_eq!(
+        remediated["advisories"],
+        json!([]),
+        "the remediated build carries the fixes the record states: {remediated:#?}"
+    );
+
+    // And the base build keeps both rows
+    let base: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{}", uuid_of("2.0.0")))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = base["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["vulnerability"]["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "CVE-2099-4242|affected".to_string(),
+            "ACME-2099-0001|affected".to_string(),
+        ]),
+        "the base build keeps every row: {base:#?}"
+    );
+
+    Ok(())
+}
+
 /// Legacy Red Hat ingestion stores an `affected` range below every stated `fixed` version.
 /// That row is inference, not a statement, so it must not contradict the direct `fixed`
 /// status of the same advisory for the same target.

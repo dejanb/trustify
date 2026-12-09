@@ -8,6 +8,7 @@ use crate::{
     legacy_context,
     purl::model::{
         BasePurlHead, PurlHead, VersionedPurlHead, details::version_range::VersionRange,
+        distribution,
     },
     sbom::{model::SbomHead, service::sbom::LicenseBasicInfo},
     vulnerability::model::VulnerabilityHead,
@@ -415,9 +416,47 @@ impl PurlAdvisory {
         product_statuses: Vec<ProductStatusCatcher>,
         tx: &C,
     ) -> Result<Vec<Self>, Error> {
-        let vulns = purl_statuses.load_one(vulnerability::Entity, tx).await?;
+        let statuses = purl_statuses.load_one(status::Entity, tx).await?;
 
         let advisories = purl_statuses.load_one(advisory::Entity, tx).await?;
+
+        // A distribution's OSV record stating that this version is the remediated build
+        // makes the CVE rows it addresses noise on this page: the package's own supplier
+        // states the fix is in. Those rows, and the record's own row, are dropped; every
+        // other row is kept as is. A statement matches the exact remediated build, so only
+        // this version is affected. The record is stored under its own ID, which is what
+        // distinguishes it from an assessment keyed on the CVE itself.
+        let remediations = distribution::Remediations::load(
+            purl_statuses
+                .iter()
+                .zip(statuses.iter())
+                .zip(advisories.iter())
+                .filter_map(|((row, status), advisory)| {
+                    (status.as_ref().is_some_and(|status| status.slug == "fixed")
+                        && advisory
+                            .as_ref()
+                            .is_some_and(|advisory| advisory.document_id == row.vulnerability_id))
+                    .then_some((row.advisory_id, row.vulnerability_id.clone()))
+                }),
+            tx,
+        )
+        .await?;
+
+        let mut kept = (Vec::new(), Vec::new());
+        for ((row, status), advisory) in purl_statuses.into_iter().zip(statuses).zip(advisories) {
+            let is_statement = remediations.is_statement(row.advisory_id, &row.vulnerability_id);
+            let is_remediated = remediations.is_remediated(&row.vulnerability_id)
+                && status
+                    .as_ref()
+                    .is_some_and(|status| status.slug == "affected");
+            if !is_statement && !is_remediated {
+                kept.0.push(row);
+                kept.1.push(advisory);
+            }
+        }
+        let (purl_statuses, advisories) = kept;
+
+        let vulns = purl_statuses.load_one(vulnerability::Entity, tx).await?;
 
         // Bulk-fetch fix versions for all (advisory, vulnerability) pairs
         let mut all_advisory_ids: Vec<Uuid> = purl_statuses.iter().map(|s| s.advisory_id).collect();

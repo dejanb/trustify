@@ -21,7 +21,7 @@ use futures::future::join_all;
 use rstest::rstest;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
     str::FromStr,
@@ -1567,6 +1567,106 @@ async fn get_advisories_vex_reconciliation(ctx: &TrustifyContext) -> Result<(), 
             .any(|s| *s == "fixed" || *s == "not_affected"),
         "include_resolved should include fixed or not_affected statuses, got: {resolved_statuses:?}"
     );
+
+    Ok(())
+}
+
+/// A distribution's remediation record keeps the CVE rows of the build it names off the
+/// SBOM Vulnerabilities tab (TC-7850): the record — the build's own supplier — states the
+/// remediated build carries the fixes for the CVEs it addresses, so their `affected` rows,
+/// and the record's own row, are noise for that package. The base build keeps every row.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn get_advisories_distribution_record_remediated_build(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given the Lightwell record for netty-codec-dns, fixed in `4.1.132.Final-rhlw-00002`,
+    // addressing CVE-2026-42579 (a public advisory from lightwell-osv)
+    ctx.ingest_document("osv/RHLW-2026-02416b185203289c.json")
+        .await?;
+    // And the upstream GHSA's OSV record, keying CVE-2026-42579 affected below 4.1.133.Final
+    let mut ghsa: Value = serde_json::from_slice(
+        &trustify_test_context::document_bytes("osv/RHLW-2026-02416b185203289c.json").await?,
+    )?;
+    ghsa["id"] = json!("GHSA-cm33-6792-r9fm");
+    ghsa["aliases"] = json!(["CVE-2026-42579"]);
+    ghsa["upstream"] = json!([]);
+    ghsa["references"] = json!([]);
+    ghsa["affected"][0]["package"]["ecosystem"] = json!("Maven");
+    ghsa["affected"][0]["versions"] = json!([]);
+    ghsa["affected"][0]["database_specific"] = Value::Null;
+    ghsa["affected"][0]["ranges"] = json!([{
+        "type": "ECOSYSTEM",
+        "events": [{"introduced": "0"}, {"fixed": "4.1.133.Final"}],
+    }]);
+    ctx.ingest_json(ghsa).await?;
+    // And an SBOM with the base build and the remediated build
+    let id = ctx
+        .ingest_json(json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-0000000078501",
+            "metadata": {
+                "component": {"type": "application", "name": "lightwell-netty", "version": "1.0"}
+            },
+            "components": [
+                {"type": "library", "name": "netty-codec-dns", "version": "4.1.132.Final",
+                 "purl": "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final"},
+                {"type": "library", "name": "netty-codec-dns", "version": "4.1.132.Final-rhlw-00002",
+                 "purl": "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final-rhlw-00002"},
+            ],
+        }))
+        .await?
+        .id
+        .to_string();
+
+    let app = caller(ctx).await?;
+
+    for uri in [
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory"),
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory?include_resolved=true"),
+    ] {
+        let advisories: Value = app
+            .call_and_read_body_json(TestRequest::get().uri(&uri).to_request())
+            .await;
+
+        // Then no row mentions the remediated build
+        for advisory in advisories.as_array().unwrap() {
+            for status in advisory["status"].as_array().unwrap() {
+                for package in status["packages"].as_array().unwrap() {
+                    assert_ne!(
+                        package["version"],
+                        json!("4.1.132.Final-rhlw-00002"),
+                        "the remediated build must not appear in any row: {status:#?}"
+                    );
+                }
+            }
+        }
+
+        // And the base build keeps the upstream CVE row and the Lightwell record's row
+        let rows: BTreeSet<String> = advisories
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|advisory| advisory["status"].as_array().unwrap())
+            .map(|status| {
+                format!(
+                    "{}|{}",
+                    status["identifier"].as_str().unwrap(),
+                    status["status"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            BTreeSet::from([
+                "CVE-2026-42579|affected".to_string(),
+                "RHLW-2026-02416b185203289c|affected".to_string(),
+            ]),
+            "the base build keeps every row, for {uri}"
+        );
+    }
 
     Ok(())
 }
