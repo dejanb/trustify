@@ -1671,6 +1671,157 @@ async fn get_advisories_distribution_record_remediated_build(
     Ok(())
 }
 
+/// Fixes stay on their component (TC-7850 review): alpha's remediation record fixing
+/// CVE-2099-1001 says nothing about beta, even though beta carries a (different)
+/// remediation record of its own, so beta's unfixed finding must remain in every view.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn get_advisories_fixes_stay_on_their_component(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given a remediation record fixing CVE-2099-1001 in alpha `1.0.0+rhlw.1`
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "RHLW-2099-alpha",
+        "modified": "2026-12-01T00:00:00Z",
+        "upstream": ["CVE-2099-1001"],
+        "affected": [{
+            "package": {"ecosystem": "Red Hat Lightwell:PyPI", "name": "alpha", "purl": "pkg:pypi/alpha"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0+rhlw.1"}]}],
+        }],
+    }))
+    .await?;
+    // And one fixing only CVE-2099-1002 in beta `1.0.0+rhlw.1`
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "RHLW-2099-beta",
+        "modified": "2026-12-01T00:00:00Z",
+        "upstream": ["CVE-2099-1002"],
+        "affected": [{
+            "package": {"ecosystem": "Red Hat Lightwell:PyPI", "name": "beta", "purl": "pkg:pypi/beta"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0+rhlw.1"}]}],
+        }],
+    }))
+    .await?;
+    // And beta still affected by CVE-2099-1001 below 2.0.0
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "GHSA-2099-aaaa-bbbb",
+        "modified": "2026-12-01T00:00:00Z",
+        "aliases": ["CVE-2099-1001"],
+        "affected": [{
+            "package": {"ecosystem": "PyPI", "name": "beta", "purl": "pkg:pypi/beta"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}],
+        }],
+    }))
+    .await?;
+    // And an SBOM with both components on their remediated builds
+    let id = ctx
+        .ingest_json(json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-0000000078601",
+            "metadata": {
+                "component": {"type": "application", "name": "review-fix-isolation", "version": "1.0"}
+            },
+            "components": [
+                {"type": "library", "name": "alpha", "version": "1.0.0+rhlw.1",
+                 "purl": "pkg:pypi/alpha@1.0.0+rhlw.1"},
+                {"type": "library", "name": "beta", "version": "1.0.0+rhlw.1",
+                 "purl": "pkg:pypi/beta@1.0.0+rhlw.1"},
+            ],
+        }))
+        .await?
+        .id
+        .to_string();
+
+    let app = caller(ctx).await?;
+
+    for uri in [
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory"),
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory?include_resolved=true"),
+    ] {
+        let advisories: Value = app
+            .call_and_read_body_json(TestRequest::get().uri(&uri).to_request())
+            .await;
+
+        // Then the only row is beta's unfixed finding: beta's own fix covers CVE-2099-1002
+        // only, and alpha's fix for CVE-2099-1001 stays on alpha
+        let rows: Vec<String> = advisories
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|advisory| advisory["status"].as_array().unwrap())
+            .map(|status| {
+                format!(
+                    "{}|{}|{}",
+                    status["identifier"].as_str().unwrap(),
+                    status["status"].as_str().unwrap(),
+                    status["packages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|package| package["name"].as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["CVE-2099-1001|affected|beta".to_string()],
+            "alpha's fix must not hide beta's unfixed finding, for {uri}"
+        );
+    }
+
+    // And the package page of beta keeps the unfixed finding
+    let search: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/purl?q=beta&limit=10")
+                .to_request(),
+        )
+        .await;
+    let items = search["items"].as_array().unwrap();
+    let uuid = items
+        .iter()
+        .find(|item| {
+            item["purl"]
+                .as_str()
+                .is_some_and(|purl| purl.ends_with("rhlw.1"))
+        })
+        .map(|item| item["uuid"].as_str().unwrap())
+        .unwrap();
+    let beta: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{uuid}"))
+                .to_request(),
+        )
+        .await;
+    let rows: Vec<String> = beta["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["vulnerability"]["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec!["CVE-2099-1001|affected".to_string()],
+        "the package page keeps beta's unfixed finding: {beta:#?}"
+    );
+
+    Ok(())
+}
+
 #[test_context(TrustifyContext)]
 #[test(actix_web::test)]
 async fn get_advisories_with_deprecated_filtering(

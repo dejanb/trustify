@@ -30,13 +30,10 @@ pub fn parse(buffer: &[u8]) -> Result<Vulnerability, Error> {
 
 /// Extract the vulnerability IDs an OSV record is linked to.
 ///
-/// These are the `CVE-` entries of `aliases`. A record without a CVE alias that names the
-/// CVEs it addresses in `upstream` is a distribution's remediation record: it is keyed on
-/// its own record ID, so its statuses stay out of the CVE status pool and cannot override
-/// other vendors' assessments of the upstream CVE. This holds for any producer — a Red Hat
-/// Lightwell record (any Lightwell package) with or without `CVE-` upstream entries, and an
-/// ordinary record naming at least one `CVE-` upstream. Other records without a CVE alias
-/// yield no IDs.
+/// These are the `CVE-` entries of `aliases`. A Red Hat Lightwell record (any Lightwell package)
+/// without a CVE alias is keyed on its own record ID (`RHLW-…`), as on `main`, so its statuses
+/// stay out of the CVE status pool and cannot override other vendors' assessments of the
+/// upstream CVE. Ordinary records without a CVE alias yield no IDs.
 pub fn extract_vulnerability_ids(osv: &Vulnerability) -> Vec<&str> {
     let cves = osv
         .aliases
@@ -46,19 +43,14 @@ pub fn extract_vulnerability_ids(osv: &Vulnerability) -> Vec<&str> {
         .map(String::as_str)
         .collect::<Vec<_>>();
 
-    let distribution_record = osv
+    let lightwell = osv
         .affected
         .iter()
         .flatten()
         .filter_map(|affected| affected.package.as_ref())
-        .any(|package| matches!(package.ecosystem, Ecosystem::RedHatLightwell(_)))
-        || osv
-            .upstream
-            .iter()
-            .flatten()
-            .any(|upstream| upstream.starts_with("CVE-"));
+        .any(|package| matches!(package.ecosystem, Ecosystem::RedHatLightwell(_)));
 
-    match cves.is_empty() && distribution_record {
+    match cves.is_empty() && lightwell {
         true => vec![osv.id.as_str()],
         false => cves,
     }
@@ -134,29 +126,16 @@ mod test {
     use super::*;
     use rstest::rstest;
 
-    /// Verifies which IDs are used as vulnerability IDs for ordinary and distribution records.
+    /// Verifies which IDs are used as vulnerability IDs for ordinary and Lightwell records.
     #[rstest]
     #[case::ordinary_aliases("PyPI", Some(&["CVE-1", "GHSA-1"][..]), None, &["CVE-1"][..])]
-    #[case::ordinary_upstream_cve(
-        "PyPI",
-        None,
-        Some(&["CVE-1"][..]),
-        &["TEST-1"][..]
-    )]
-    #[case::ordinary_upstream_no_cve(
-        "PyPI",
-        None,
-        Some(&["GHSA-1"][..]),
-        &[][..]
-    )]
-    #[case::ordinary_no_aliases_no_upstream("PyPI", None, None, &[][..])]
+    #[case::ordinary_upstream_only("PyPI", None, Some(&["CVE-1"][..]), &[][..])]
     #[case::lightwell_upstream_only(
         "Red Hat Lightwell:PyPI",
         None,
         Some(&["CVE-1", "GHSA-1"][..]),
         &["TEST-1"][..]
     )]
-    #[case::lightwell_no_upstream("Red Hat Lightwell:PyPI", None, None, &["TEST-1"][..])]
     #[case::lightwell_aliases(
         "Red Hat Lightwell:Maven",
         Some(&["CVE-2", "GHSA-1", "CVE-1"][..]),

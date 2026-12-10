@@ -3624,23 +3624,24 @@ async fn purl_details_distribution_record_remediated_build(
     Ok(())
 }
 
-/// The rule is about distribution records, not about a vendor prefix: an ordinary OSV
-/// record — no CVE alias, a plain ecosystem, a non-Lightwell ID — that names the CVEs it
-/// addresses in `upstream` is stored and treated the same way.
+/// The rule is about distribution records, not about a vendor prefix: a stored record
+/// with a non-Lightwell ID — here ingested through the baseline self-keying contract — is
+/// suppressed the same way. Ingestion support for further producers is a separate change;
+/// this pins the read behavior only.
 #[test_context(TrustifyContext)]
 #[test(actix_web::test)]
 async fn purl_details_distribution_record_any_producer(
     ctx: &TrustifyContext,
 ) -> Result<(), anyhow::Error> {
-    // Given an ordinary OSV remediation record of another producer, keyed under its own
-    // ID, addressing CVE-2099-4242 and fixed in `2.0.0.acme-1`
+    // Given an already-storable remediation record whose ID is not Lightwell's, keyed
+    // under its own ID by the baseline self-keying contract, addressing CVE-2099-4242 and
+    // fixed in `2.0.0.acme-1`. That the ID carries no vendor prefix is the point.
     let mut record: Value = serde_json::from_slice(
         &trustify_test_context::document_bytes("osv/RHLW-2026-02416b185203289c.json").await?,
     )?;
     record["id"] = json!("ACME-2099-0001");
     record["upstream"] = json!(["CVE-2099-4242"]);
     record["references"] = json!([]);
-    record["affected"][0]["package"]["ecosystem"] = json!("Maven");
     record["affected"][0]["package"]["name"] = json!("org.acme:acme-lib");
     record["affected"][0]["package"]["purl"] = json!("pkg:maven/org.acme/acme-lib");
     record["affected"][0]["versions"] = json!([]);
@@ -3745,6 +3746,168 @@ async fn purl_details_distribution_record_any_producer(
             "ACME-2099-0001|affected".to_string(),
         ]),
         "the base build keeps every row: {base:#?}"
+    );
+
+    Ok(())
+}
+
+/// A CVE-keyed OSV record is an assessment, not a remediation record (TC-7850 review):
+/// its `upstream` links are references, so a `fixed` statement of its own CVE must not
+/// hide another CVE's affected row. The ordinary `fixed` assessment itself stays visible
+/// when resolved rows are requested, and out of the default affected-only view.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn purl_details_cve_keyed_record_does_not_remediate_upstream(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given an ordinary OSV record keyed on its own CVE, fixing it in `1.0.0` and merely
+    // referencing CVE-2099-1002 upstream
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "CVE-2099-1001",
+        "modified": "2026-12-01T00:00:00Z",
+        "aliases": ["CVE-2099-1001"],
+        "upstream": ["CVE-2099-1002"],
+        "affected": [{
+            "package": {"ecosystem": "PyPI", "name": "example", "purl": "pkg:pypi/example"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}],
+        }],
+    }))
+    .await?;
+    // And a GHSA keying CVE-2099-1002 affected below 2.0.0
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "GHSA-2099-dddd-eeee",
+        "modified": "2026-12-01T00:00:00Z",
+        "aliases": ["CVE-2099-1002"],
+        "affected": [{
+            "package": {"ecosystem": "PyPI", "name": "example", "purl": "pkg:pypi/example"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}],
+        }],
+    }))
+    .await?;
+    // And the fixed build, and an SBOM holding it
+    ctx.graph
+        .ingest_qualified_package(&Purl::from_str("pkg:pypi/example@1.0.0")?, &ctx.db)
+        .await?;
+    let sbom = ctx
+        .ingest_json(json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-0000000078701",
+            "metadata": {
+                "component": {"type": "application", "name": "review-cve-keyed", "version": "1.0"}
+            },
+            "components": [
+                {"type": "library", "name": "example", "version": "1.0.0",
+                 "purl": "pkg:pypi/example@1.0.0"},
+            ],
+        }))
+        .await?
+        .id
+        .to_string();
+
+    let app = caller(ctx).await?;
+
+    // The package page nests the vulnerability head; the SBOM page flattens it
+    let package_row = |status: &Value| {
+        format!(
+            "{}|{}",
+            status["vulnerability"]["identifier"].as_str().unwrap(),
+            status["status"].as_str().unwrap()
+        )
+    };
+    let sbom_row = |status: &Value| {
+        format!(
+            "{}|{}",
+            status["identifier"].as_str().unwrap(),
+            status["status"].as_str().unwrap()
+        )
+    };
+
+    // When reading the package page of the fixed build, both rows remain: the referenced
+    // CVE's affected row, and the ordinary fixed assessment of the record's own CVE
+    let search: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/purl?q=example&limit=10")
+                .to_request(),
+        )
+        .await;
+    let uuid = search["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item["uuid"].as_str())
+        .unwrap_or_else(|| panic!("no purl found for example: {search:#?}"));
+    let package: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{uuid}"))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = package["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(package_row)
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "CVE-2099-1001|fixed".to_string(),
+            "CVE-2099-1002|affected".to_string(),
+        ]),
+        "an upstream reference is not a fix, and the own-CVE assessment stays: {package:#?}"
+    );
+
+    // And the SBOM views agree: the affected row stays, the ordinary fixed assessment is
+    // requested explicitly rather than leaking into the default view
+    let default: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/sbom/urn:uuid:{sbom}/advisory"))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = default
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(sbom_row)
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from(["CVE-2099-1002|affected".to_string()]),
+        "the default view keeps the affected row and hides nothing else: {default:#?}"
+    );
+
+    let resolved: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!(
+                    "/api/v3/sbom/urn:uuid:{sbom}/advisory?include_resolved=true"
+                ))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = resolved
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(sbom_row)
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "CVE-2099-1001|fixed".to_string(),
+            "CVE-2099-1002|affected".to_string(),
+        ]),
+        "the resolved view keeps the ordinary fixed assessment: {resolved:#?}"
     );
 
     Ok(())

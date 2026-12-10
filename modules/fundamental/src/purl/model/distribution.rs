@@ -1,25 +1,48 @@
 //! A distribution's OSV remediation records, for the CVE-centric package pages.
 //!
-//! An OSV record without a CVE alias that names the CVEs it addresses in `upstream` is a
-//! distribution's remediation record: it states that the build its `fixed` event names
-//! carries the fixes for those CVEs. Ingestion stores that statement as an exact `fixed`
-//! status under the record's own ID, and `advisory_vulnerability_upstream` carries the CVEs
-//! it addresses.
+//! An OSV record stored under its own ID — not keyed on a CVE — that names the CVEs it
+//! addresses in `upstream` is a distribution's remediation record: it states that the build
+//! its `fixed` event names carries the fixes for those CVEs. Ingestion stores that
+//! statement as an exact `fixed` status under the record's own ID, and
+//! `advisory_vulnerability_upstream` carries the CVEs it addresses.
+//!
+//! The contract is structural, the same for every producer: for a qualifying record, its
+//! exact `fixed` statement covers the CVEs it explicitly addresses, in the same package
+//! context it matched. An `upstream` edge alone is not a fix claim — a CVE-keyed
+//! assessment's upstream entries are references to other flaws, and granting them
+//! suppression would hide a finding the record says nothing about. Suppression is
+//! component-local: one component's statement never covers another component, and another
+//! CVE's fix never covers this one. Nothing is assumed about later builds of the same base
+//! being cumulative.
 //!
 //! When a package version *is* the build such a record names as fixed, the CVE rows shown
 //! for that package are noise: the package's own supplier states the fix is in. The read
 //! paths use this module to drop those rows — and the record's own row, which is
-//! remediation data, not a vulnerability. A statement matches the exact remediated build
-//! only, so no other vendor's build is involved, and nothing is assumed about later builds
-//! of the same base being cumulative.
+//! remediation data, not a vulnerability.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
-use trustify_entity::advisory_vulnerability_upstream;
+use trustify_entity::{advisory, advisory_vulnerability_upstream};
 use uuid::Uuid;
 
 use crate::Error;
+
+/// Whether `vulnerability` is an advisory's own subject, making the advisory a
+/// distribution's remediation record rather than an assessment of a CVE.
+///
+/// Structural conditions, with no producer-specific check: the advisory is an OSV record,
+/// its stored vulnerability is the record itself (not a CVE some alias or upstream entry
+/// refers to), and that key is not a CVE. A CVE-keyed assessment — including an OSV record
+/// whose own ID is a CVE — is never a remediation record, whatever its `upstream` lists.
+pub(crate) fn is_record(advisory: &advisory::Model, vulnerability: &str) -> bool {
+    advisory
+        .labels
+        .get("type")
+        .is_some_and(|kind| kind == "osv")
+        && advisory.document_id == vulnerability
+        && !vulnerability.starts_with("CVE-")
+}
 
 /// The remediation statements that matched a package version, with the CVEs their records
 /// address.
@@ -36,8 +59,8 @@ pub(crate) struct Remediations {
 impl Remediations {
     /// Load the CVEs the given statements address.
     ///
-    /// The statements are the `(advisory, record)` pairs of `fixed` statuses from records
-    /// stored under their own ID, already matched to a package version, as collected by the
+    /// The statements are the `(advisory, record)` pairs of `fixed` statuses from
+    /// [`is_record`] advisories, already matched to a package version, as collected by the
     /// caller.
     pub(crate) async fn load<C: ConnectionTrait>(
         statements: impl IntoIterator<Item = (Uuid, String)>,
@@ -83,11 +106,17 @@ impl Remediations {
             .contains_key(&(advisory, vulnerability.to_string()))
     }
 
-    /// Whether a statement names this vulnerability as addressed for the matched package
-    /// version.
-    pub(crate) fn is_remediated(&self, vulnerability: &str) -> bool {
-        self.statements
-            .values()
-            .any(|cves| cves.contains(vulnerability))
+    /// Whether one of the given statements — the ones matched to this component — names
+    /// this vulnerability as addressed.
+    pub(crate) fn remediates(
+        &self,
+        statements: &BTreeSet<(Uuid, String)>,
+        vulnerability: &str,
+    ) -> bool {
+        statements.iter().any(|key| {
+            self.statements
+                .get(key)
+                .is_some_and(|cves| cves.contains(vulnerability))
+        })
     }
 }

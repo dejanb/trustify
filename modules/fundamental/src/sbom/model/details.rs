@@ -481,7 +481,9 @@ impl SbomDetails {
                 .is_some_and(|status| status.slug == "fixed");
             let is_own_record = advisories_map
                 .get(&id_set.advisory_id)
-                .is_some_and(|advisory| advisory.document_id == id_set.vulnerability_id);
+                .is_some_and(|advisory| {
+                    distribution::is_record(advisory, &id_set.vulnerability_id)
+                });
             if is_fixed && is_own_record {
                 statements_by_node
                     .entry(id_set.sbom_node_id.clone())
@@ -497,17 +499,35 @@ impl SbomDetails {
         )
         .await?;
         id_sets.retain(|id_set| {
+            // The status query fetches `fixed` rows stored under their advisory's own ID
+            // beyond the requested statuses, as support evidence for the statements below.
+            // They are never returned by themselves: an eligible record's row is dropped
+            // as a statement (or, addressing no CVE, left to the requested filter below),
+            // and an ineligible record's `fixed` row — e.g. an ordinary CVE-keyed
+            // assessment — was still fetched by the same widening and must not leak into
+            // an Affected-only response.
+            if !fixed_requested
+                && statuses_map
+                    .get(&id_set.status_id)
+                    .is_some_and(|status| status.slug == "fixed")
+                && advisories_map
+                    .get(&id_set.advisory_id)
+                    .is_some_and(|advisory| advisory.document_id == id_set.vulnerability_id)
+            {
+                return false;
+            }
             let Some(statements) = statements_by_node.get(&id_set.sbom_node_id) else {
                 return true;
             };
             if statements.contains(&(id_set.advisory_id, id_set.vulnerability_id.clone())) {
-                // The record's own row: dropped when it is a statement, or when its `fixed`
-                // status was not part of the request (it was collected to detect the
-                // statement).
-                return !remediations.is_statement(id_set.advisory_id, &id_set.vulnerability_id)
-                    && fixed_requested;
+                // The record's own row: dropped when it is a statement — remediation
+                // data, not a vulnerability — and kept when it addresses no CVE.
+                return !remediations.is_statement(id_set.advisory_id, &id_set.vulnerability_id);
             }
-            !(remediations.is_remediated(&id_set.vulnerability_id)
+            // Only this component's own statements decide: another component's fix never
+            // covers this one, and this component's fix for another CVE covers nothing
+            // here.
+            !(remediations.remediates(statements, &id_set.vulnerability_id)
                 && statuses_map
                     .get(&id_set.status_id)
                     .is_some_and(|status| status.slug == "affected"))

@@ -23,7 +23,7 @@ use sea_query::{
     UnionType,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use trustify_common::{
     db::VersionMatches,
     db::multi_model::{FromQueryResultMultiModel, SelectIntoMultiModel},
@@ -426,26 +426,24 @@ impl PurlAdvisory {
         // other row is kept as is. A statement matches the exact remediated build, so only
         // this version is affected. The record is stored under its own ID, which is what
         // distinguishes it from an assessment keyed on the CVE itself.
-        let remediations = distribution::Remediations::load(
-            purl_statuses
-                .iter()
-                .zip(statuses.iter())
-                .zip(advisories.iter())
-                .filter_map(|((row, status), advisory)| {
-                    (status.as_ref().is_some_and(|status| status.slug == "fixed")
-                        && advisory
-                            .as_ref()
-                            .is_some_and(|advisory| advisory.document_id == row.vulnerability_id))
-                    .then_some((row.advisory_id, row.vulnerability_id.clone()))
-                }),
-            tx,
-        )
-        .await?;
+        let statements = purl_statuses
+            .iter()
+            .zip(statuses.iter())
+            .zip(advisories.iter())
+            .filter_map(|((row, status), advisory)| {
+                (status.as_ref().is_some_and(|status| status.slug == "fixed")
+                    && advisory.as_ref().is_some_and(|advisory| {
+                        distribution::is_record(advisory, &row.vulnerability_id)
+                    }))
+                .then_some((row.advisory_id, row.vulnerability_id.clone()))
+            })
+            .collect::<BTreeSet<_>>();
+        let remediations = distribution::Remediations::load(statements.iter().cloned(), tx).await?;
 
         let mut kept = (Vec::new(), Vec::new());
         for ((row, status), advisory) in purl_statuses.into_iter().zip(statuses).zip(advisories) {
             let is_statement = remediations.is_statement(row.advisory_id, &row.vulnerability_id);
-            let is_remediated = remediations.is_remediated(&row.vulnerability_id)
+            let is_remediated = remediations.remediates(&statements, &row.vulnerability_id)
                 && status
                     .as_ref()
                     .is_some_and(|status| status.slug == "affected");
