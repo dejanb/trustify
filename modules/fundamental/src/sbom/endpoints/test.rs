@@ -19,6 +19,7 @@ use actix_web::{
 use flate2::bufread::GzDecoder;
 use futures::future::join_all;
 use rstest::rstest;
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -1600,7 +1601,8 @@ async fn get_advisories_distribution_record_remediated_build(
         "events": [{"introduced": "0"}, {"fixed": "4.1.133.Final"}],
     }]);
     ctx.ingest_json(ghsa).await?;
-    // And an SBOM with the base build and the remediated build
+    // And an SBOM with the base build, the remediated build, and a later build past the
+    // stated fix, which must not inherit it
     let id = ctx
         .ingest_json(json!({
             "bomFormat": "CycloneDX",
@@ -1615,6 +1617,8 @@ async fn get_advisories_distribution_record_remediated_build(
                  "purl": "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final"},
                 {"type": "library", "name": "netty-codec-dns", "version": "4.1.132.Final-rhlw-00002",
                  "purl": "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final-rhlw-00002"},
+                {"type": "library", "name": "netty-codec-dns", "version": "4.1.132.Final-rhlw-00009",
+                 "purl": "pkg:maven/io.netty/netty-codec-dns@4.1.132.Final-rhlw-00009"},
             ],
         }))
         .await?
@@ -1644,7 +1648,9 @@ async fn get_advisories_distribution_record_remediated_build(
             }
         }
 
-        // And the base build keeps the upstream CVE row and the Lightwell record's row
+        // And the base build keeps the upstream CVE row and the Lightwell record's row,
+        // while the later build is not presumed fixed: the statement matches the exact
+        // remediated build only, so the CVE row covers it alongside the base
         let rows: BTreeSet<String> = advisories
             .as_array()
             .unwrap()
@@ -1664,8 +1670,33 @@ async fn get_advisories_distribution_record_remediated_build(
                 "CVE-2026-42579|affected".to_string(),
                 "RHLW-2026-02416b185203289c|affected".to_string(),
             ]),
-            "the base build keeps every row, for {uri}"
+            "the base build and the later build keep their rows, for {uri}"
         );
+
+        // And the CVE row covers the base build and the later build, not the remediated one
+        for status in advisories
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        {
+            if status["identifier"] == json!("CVE-2026-42579") {
+                let versions: BTreeSet<String> = status["packages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|package| package["version"].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    versions,
+                    BTreeSet::from([
+                        "4.1.132.Final".to_string(),
+                        "4.1.132.Final-rhlw-00009".to_string(),
+                    ]),
+                    "the later build is not presumed fixed, for {uri}"
+                );
+            }
+        }
     }
 
     Ok(())
@@ -1818,6 +1849,84 @@ async fn get_advisories_fixes_stay_on_their_component(
         vec!["CVE-2099-1001|affected".to_string()],
         "the package page keeps beta's unfixed finding: {beta:#?}"
     );
+
+    Ok(())
+}
+
+/// A large valid matched-statement set must not break the page (TC-7850 review): the
+/// upstream lookup carries its batch in one array parameter, so collecting many
+/// remediation records in a single request answers instead of exceeding PostgreSQL's
+/// parameter limit.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn get_advisories_many_matched_records_do_not_exceed_the_parameter_limit(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given one valid exact-fixed remediation record for `fanout`
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "RHLW-2099-fanout",
+        "modified": "2026-12-01T00:00:00Z",
+        "upstream": ["CVE-2099-3001"],
+        "affected": [{
+            "package": {"ecosystem": "Red Hat Lightwell:PyPI", "name": "fanout", "purl": "pkg:pypi/fanout"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0+rhlw.1"}]}],
+        }],
+    }))
+    .await?;
+    // And an SBOM on the remediated build
+    let id = ctx
+        .ingest_json(json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-0000000078801",
+            "metadata": {
+                "component": {"type": "application", "name": "fanout-review", "version": "1.0"}
+            },
+            "components": [
+                {"type": "library", "name": "fanout", "version": "1.0.0+rhlw.1",
+                 "purl": "pkg:pypi/fanout@1.0.0+rhlw.1"},
+            ],
+        }))
+        .await?
+        .id
+        .to_string();
+
+    // And 65,535 more records of the same stored shape, seeded in bulk directly: exactly
+    // 65,536 matched statements, one past PostgreSQL's parameter limit if the batch were
+    // bound per ID.
+    for sql in [
+        "CREATE TABLE probe_records AS SELECT md5('advisory-' || n)::uuid AS id, 'ACME-' || n AS key FROM generate_series(1,65535) n",
+        "INSERT INTO vulnerability (id) SELECT key FROM probe_records",
+        "INSERT INTO advisory (id, identifier, document_id, deprecated, labels, source_document_id) SELECT p.id, p.key, p.key, false, a.labels, a.source_document_id FROM probe_records p CROSS JOIN advisory a WHERE a.document_id = 'RHLW-2099-fanout'",
+        "INSERT INTO advisory_vulnerability (advisory_id, vulnerability_id) SELECT id, key FROM probe_records",
+        "INSERT INTO advisory_vulnerability_upstream (advisory_id, vulnerability_id, upstream_id) SELECT id, key, 'CVE-2099-3001' FROM probe_records",
+        "INSERT INTO purl_status (id, advisory_id, vulnerability_id, status_id, base_purl_id, version_range_id, context_cpe_id) SELECT p.id, p.id, p.key, s.status_id, s.base_purl_id, s.version_range_id, s.context_cpe_id FROM probe_records p CROSS JOIN purl_status s JOIN status st ON st.id = s.status_id WHERE s.vulnerability_id = 'RHLW-2099-fanout' AND st.slug = 'fixed'",
+    ] {
+        // SAFETY: static SQL without interpolated values, cloning an already-ingested row
+        // shape at scale; input is a fixed literal, not user data.
+        ctx.db
+            .execute_raw(Statement::from_string(DbBackend::Postgres, sql))
+            .await?;
+    }
+
+    let app = caller(ctx).await?;
+
+    // When reading either view, the page answers, with every matched record's row suppressed
+    for uri in [
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory"),
+        format!("/api/v3/sbom/urn:uuid:{id}/advisory?include_resolved=true"),
+    ] {
+        let advisories: Value = app
+            .call_and_read_body_json(TestRequest::get().uri(&uri).to_request())
+            .await;
+        assert_eq!(
+            advisories,
+            json!([]),
+            "a large valid matched statement set must not break the page, for {uri}"
+        );
+    }
 
     Ok(())
 }

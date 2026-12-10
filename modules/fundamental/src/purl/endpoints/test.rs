@@ -3913,6 +3913,178 @@ async fn purl_details_cve_keyed_record_does_not_remediate_upstream(
     Ok(())
 }
 
+/// A statement covers only the CVEs it addresses, and a record addressing no CVE is left
+/// entirely alone (TC-7850 review): a matching record fixing CVE-2099-2001 does not hide
+/// the component's unrelated finding CVE-2099-2002, while the record whose `upstream`
+/// names no CVE keeps its own row under the requested status filter.
+#[test_context(TrustifyContext)]
+#[test(actix_web::test)]
+async fn purl_details_statement_covers_only_the_cves_it_addresses(
+    ctx: &TrustifyContext,
+) -> Result<(), anyhow::Error> {
+    // Given a remediation record for `gamma`, fixing only CVE-2099-2001 in the installed
+    // build
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "RHLW-2099-gamma",
+        "modified": "2026-12-01T00:00:00Z",
+        "upstream": ["CVE-2099-2001"],
+        "affected": [{
+            "package": {"ecosystem": "Red Hat Lightwell:PyPI", "name": "gamma", "purl": "pkg:pypi/gamma"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0+rhlw.1"}]}],
+        }],
+    }))
+    .await?;
+    // And a record of the same build naming no CVE, stored by the baseline self-keying
+    ctx.ingest_json(json!({
+        "schema_version": "1.9.0",
+        "id": "RHLW-2099-silent",
+        "modified": "2026-12-01T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "Red Hat Lightwell:PyPI", "name": "gamma", "purl": "pkg:pypi/gamma"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0+rhlw.1"}]}],
+        }],
+    }))
+    .await?;
+    // And gamma affected by CVE-2099-2001 and the unrelated CVE-2099-2002 below 2.0.0
+    for cve in ["CVE-2099-2001", "CVE-2099-2002"] {
+        ctx.ingest_json(json!({
+            "schema_version": "1.9.0",
+            "id": format!("GHSA-2099-{cve}"),
+            "modified": "2026-12-01T00:00:00Z",
+            "aliases": [cve],
+            "affected": [{
+                "package": {"ecosystem": "PyPI", "name": "gamma", "purl": "pkg:pypi/gamma"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}],
+            }],
+        }))
+        .await?;
+    }
+    // And the SBOM and package page hold the remediated build
+    let sbom = ctx
+        .ingest_json(json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "version": 1,
+            "serialNumber": "urn:uuid:00000000-0000-0000-0000-0000000078901",
+            "metadata": {
+                "component": {"type": "application", "name": "gamma-review", "version": "1.0"}
+            },
+            "components": [
+                {"type": "library", "name": "gamma", "version": "1.0.0+rhlw.1",
+                 "purl": "pkg:pypi/gamma@1.0.0+rhlw.1"},
+            ],
+        }))
+        .await?
+        .id
+        .to_string();
+
+    let app = caller(ctx).await?;
+
+    // The package page keeps the unrelated finding and the silent record's own row
+    let search: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri("/api/v3/purl?q=gamma&limit=10")
+                .to_request(),
+        )
+        .await;
+    let uuid = search["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item["uuid"].as_str())
+        .unwrap_or_else(|| panic!("no purl found for gamma: {search:#?}"));
+    let package: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/purl/{uuid}"))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = package["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["vulnerability"]["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "RHLW-2099-silent|fixed".to_string(),
+            "CVE-2099-2002|affected".to_string(),
+        ]),
+        "only the addressed CVE is hidden, and the silent record keeps its row: {package:#?}"
+    );
+
+    // The SBOM default view keeps the unrelated finding alone
+    let default: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!("/api/v3/sbom/urn:uuid:{sbom}/advisory"))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = default
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from(["CVE-2099-2002|affected".to_string()]),
+        "the default view keeps the unrelated finding alone: {default:#?}"
+    );
+
+    // And the resolved view also keeps the silent record's own row
+    let resolved: Value = app
+        .call_and_read_body_json(
+            TestRequest::get()
+                .uri(&format!(
+                    "/api/v3/sbom/urn:uuid:{sbom}/advisory?include_resolved=true"
+                ))
+                .to_request(),
+        )
+        .await;
+    let rows: BTreeSet<String> = resolved
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|advisory| advisory["status"].as_array().unwrap())
+        .map(|status| {
+            format!(
+                "{}|{}",
+                status["identifier"].as_str().unwrap(),
+                status["status"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            "RHLW-2099-silent|fixed".to_string(),
+            "CVE-2099-2002|affected".to_string(),
+        ]),
+        "the resolved view keeps the silent record's row: {resolved:#?}"
+    );
+
+    Ok(())
+}
+
 /// Legacy Red Hat ingestion stores an `affected` range below every stated `fixed` version.
 /// That row is inference, not a statement, so it must not contradict the direct `fixed`
 /// status of the same advisory for the same target.

@@ -22,7 +22,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{ConnectionTrait, EntityTrait, QueryFilter};
+use sea_query::{Expr, ExprTrait, PgFunc};
 use trustify_entity::{advisory, advisory_vulnerability_upstream};
 use uuid::Uuid;
 
@@ -74,15 +75,23 @@ impl Remediations {
         let advisory_ids = map
             .keys()
             .map(|(advisory, _)| *advisory)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>();
         if advisory_ids.is_empty() {
             return Ok(Self { statements: map });
         }
 
         // The report path resolves the same relation; only `CVE-` prefixed IDs name the
-        // vulnerabilities a record addresses, everything else is a reference.
+        // vulnerabilities a record addresses, everything else is a reference. A single
+        // array parameter carries the batch, as the surrounding SBOM prefetches do: a
+        // bind parameter per ID would overflow PostgreSQL's parameter limit on a request
+        // collecting very many statements.
         for link in advisory_vulnerability_upstream::Entity::find()
-            .filter(advisory_vulnerability_upstream::Column::AdvisoryId.is_in(advisory_ids))
+            .filter(
+                Expr::col(advisory_vulnerability_upstream::Column::AdvisoryId)
+                    .eq(PgFunc::any(advisory_ids)),
+            )
             .all(tx)
             .await?
         {
