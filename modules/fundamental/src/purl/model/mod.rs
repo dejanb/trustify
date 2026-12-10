@@ -13,6 +13,7 @@ use trustify_entity::{base_purl, qualified_purl, versioned_purl};
 use utoipa::ToSchema;
 
 pub mod details;
+pub(crate) mod distribution;
 pub mod summary;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, ToSchema, Hash)]

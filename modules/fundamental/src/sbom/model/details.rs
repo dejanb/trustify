@@ -3,7 +3,7 @@ use crate::{
     Error,
     advisory::model::AdvisoryHead,
     common::model::ScoredVector,
-    purl::model::{details::purl::StatusContext, summary::purl::PurlSummary},
+    purl::model::{details::purl::StatusContext, distribution, summary::purl::PurlSummary},
     sbom::{
         model::{SbomPackage, raw_sql},
         service::{SbomService, sbom::QueryCatcher},
@@ -131,9 +131,25 @@ impl SbomDetails {
             .join(JoinType::Join, purl_status::Relation::Status.def());
 
         if !statuses.is_empty() {
-            query = query
-                .filter(Expr::col((status::Entity, status::Column::Slug)).is_in(statuses.clone()));
+            // `fixed` statements of records stored under their own ID are collected
+            // regardless of the requested statuses: below, they decide which CVE rows of
+            // the build they name are remediation noise. A statement matches the exact
+            // remediated build only, so the widening is inert unless one is present.
+            query = query.filter(
+                Expr::col((status::Entity, status::Column::Slug))
+                    .is_in(statuses.clone())
+                    .or(Expr::col((status::Entity, status::Column::Slug))
+                        .eq("fixed")
+                        .and(
+                            Expr::col((purl_status::Entity, purl_status::Column::VulnerabilityId))
+                                .eq(Expr::col((advisory::Entity, advisory::Column::DocumentId))),
+                        )),
+            );
         }
+
+        // Statements are collected below even when `fixed` is not among the requested
+        // statuses; a record addressing no CVE is left entirely alone.
+        let fixed_requested = statuses.is_empty() || statuses.iter().any(|s| s == "fixed");
 
         query = query.filter(Expr::cust_with_values(
             raw_sql::context_cpe_filter_sql(),
@@ -451,6 +467,71 @@ impl SbomDetails {
                 }
             }
         }
+
+        // A distribution's remediation record states that the build its `fixed` event
+        // names carries the fixes for the CVEs it addresses. Such a record's exact `fixed`
+        // status matched a package of this SBOM, so the CVE rows it covers are noise for
+        // that package, and so is the record's own row; every other package keeps all of
+        // its rows. The record is stored under its own ID, which is what distinguishes it
+        // from an assessment keyed on the CVE itself.
+        let mut statements_by_node: BTreeMap<String, BTreeSet<(Uuid, String)>> = BTreeMap::new();
+        for id_set in &id_sets {
+            let is_fixed = statuses_map
+                .get(&id_set.status_id)
+                .is_some_and(|status| status.slug == "fixed");
+            let is_own_record = advisories_map
+                .get(&id_set.advisory_id)
+                .is_some_and(|advisory| {
+                    distribution::is_record(advisory, &id_set.vulnerability_id)
+                });
+            if is_fixed && is_own_record {
+                statements_by_node
+                    .entry(id_set.sbom_node_id.clone())
+                    .or_default()
+                    .insert((id_set.advisory_id, id_set.vulnerability_id.clone()));
+            }
+        }
+        let remediations = distribution::Remediations::load(
+            statements_by_node
+                .values()
+                .flat_map(|statements| statements.iter().cloned()),
+            tx,
+        )
+        .await?;
+        id_sets.retain(|id_set| {
+            // The status query fetches `fixed` rows stored under their advisory's own ID
+            // beyond the requested statuses, as support evidence for the statements below.
+            // They are never returned by themselves: an eligible record's row is dropped
+            // as a statement (or, addressing no CVE, left to the requested filter below),
+            // and an ineligible record's `fixed` row — e.g. an ordinary CVE-keyed
+            // assessment — was still fetched by the same widening and must not leak into
+            // an Affected-only response.
+            if !fixed_requested
+                && statuses_map
+                    .get(&id_set.status_id)
+                    .is_some_and(|status| status.slug == "fixed")
+                && advisories_map
+                    .get(&id_set.advisory_id)
+                    .is_some_and(|advisory| advisory.document_id == id_set.vulnerability_id)
+            {
+                return false;
+            }
+            let Some(statements) = statements_by_node.get(&id_set.sbom_node_id) else {
+                return true;
+            };
+            if statements.contains(&(id_set.advisory_id, id_set.vulnerability_id.clone())) {
+                // The record's own row: dropped when it is a statement — remediation
+                // data, not a vulnerability — and kept when it addresses no CVE.
+                return !remediations.is_statement(id_set.advisory_id, &id_set.vulnerability_id);
+            }
+            // Only this component's own statements decide: another component's fix never
+            // covers this one, and this component's fix for another CVE covers nothing
+            // here.
+            !(remediations.remediates(statements, &id_set.vulnerability_id)
+                && statuses_map
+                    .get(&id_set.status_id)
+                    .is_some_and(|status| status.slug == "affected"))
+        });
 
         // Reconstruct QueryCatcher objects from IDs and lookup maps
         let mut relevant_advisory_info = Vec::with_capacity(id_sets.len());
